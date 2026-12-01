@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import pathlib
 import re
@@ -525,6 +526,59 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
         # Replay of consumed approval link fails (404)
         code, _, _ = _http_call("GET", f"{base}/approvals/{aid}")
         self.assertEqual(code, 404)
+
+    def test_chunked_transfer_encoding_on_mcp_and_keepalive(self):
+        _, tok = self._obtain_oauth_tokens()
+        access = tok["access_token"]
+
+        def send_chunked(conn: http.client.HTTPConnection, payload: dict, sid: str | None = None) -> tuple[int, dict, dict]:
+            raw = json.dumps(payload).encode("utf-8")
+            mid = max(1, len(raw) // 2)
+            parts = (raw[:mid], raw[mid:])
+            conn.putrequest("POST", "/mcp")
+            conn.putheader("Authorization", f"Bearer {access}")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            if sid:
+                conn.putheader("Mcp-Session-Id", sid)
+            conn.endheaders()
+            for part in parts:
+                if not part:
+                    continue
+                conn.send(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+            conn.send(b"0\r\n\r\n")
+            resp = conn.getresponse()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            data = json.loads(resp.read().decode("utf-8"))
+            return resp.status, hdrs, data
+
+        conn = http.client.HTTPConnection(self.mcp_server.host, self.mcp_server.port, timeout=10.0)
+        try:
+            st1, hdr1, r1 = send_chunked(
+                conn,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "caddy-proxy"}},
+                },
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(r1["result"]["protocolVersion"], "2025-06-18")
+            sid = hdr1["mcp-session-id"]
+
+            # Reuse exact same keep-alive connection for a second multi-chunk request
+            st2, _, r2 = send_chunked(
+                conn,
+                {"jsonrpc": "2.0", "id": 22, "method": "tools/list"},
+                sid=sid,
+            )
+            self.assertEqual(st2, 200)
+            tool_names = {t["name"] for t in r2["result"]["tools"]}
+            self.assertEqual(len(tool_names), 7)
+            self.assertIn("list_workers", tool_names)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

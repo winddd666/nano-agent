@@ -30,7 +30,7 @@ from .protocol import (
 )
 
 SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-DEFAULT_MCP_VERSION = "2025-03-26"
+DEFAULT_MCP_VERSION = "2025-06-18"
 SUPPORTED_SCOPES = ("mcp:tools",)
 MAX_CLIENTS = 64
 MAX_SESSIONS = 256
@@ -530,9 +530,11 @@ class MCPGatewayState:
         public_url: str,
         state_dir: str | pathlib.Path | None = None,
         passphrase: str | None = None,
+        verbose: bool = False,
     ):
         self.hub = hub
         self.public_url = public_url.rstrip("/")
+        self.verbose = bool(verbose)
         self.oauth = OAuthStore(state_dir=state_dir, passphrase=passphrase)
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
@@ -730,19 +732,76 @@ class _MCPHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return
 
+    def _trace_request(self, status: int, detail: str | None = None) -> None:
+        st = getattr(self.server, "gateway_state", None)
+        if st is None or not st.verbose:
+            return
+        clean_path = urllib.parse.urlparse(self.path).path
+        suffix = f" ({detail})" if detail else ""
+        print(f"[mcp] {self.command} {clean_path} -> {int(status)}{suffix}", file=sys.stderr, flush=True)
+
+    def _read_chunked_body_bytes(self) -> tuple[bytes | None, int | None]:
+        buf = bytearray()
+        while True:
+            line = self.rfile.readline(65536)
+            if not line:
+                self.close_connection = True
+                return None, HTTPStatus.BAD_REQUEST
+            size_part = line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_part, 16)
+            except ValueError:
+                self.close_connection = True
+                return None, HTTPStatus.BAD_REQUEST
+            if size < 0:
+                self.close_connection = True
+                return None, HTTPStatus.BAD_REQUEST
+            if size == 0:
+                while True:
+                    trailer = self.rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                return bytes(buf), None
+            if len(buf) + size > MAX_BODY_BYTES:
+                self.close_connection = True
+                return None, HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+            remaining = size
+            while remaining > 0:
+                chunk = self.rfile.read(remaining)
+                if not chunk:
+                    self.close_connection = True
+                    return None, HTTPStatus.BAD_REQUEST
+                buf.extend(chunk)
+                remaining -= len(chunk)
+            crlf = self.rfile.readline(64)
+            if crlf not in (b"\r\n", b"\n"):
+                self.close_connection = True
+                return None, HTTPStatus.BAD_REQUEST
+
     def _read_body_bytes(self) -> tuple[bytes | None, int | None]:
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            return self._read_chunked_body_bytes()
+
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
             return b"", None
         try:
             length = int(raw_len)
         except ValueError:
+            self.close_connection = True
             return None, HTTPStatus.BAD_REQUEST
         if length < 0:
+            self.close_connection = True
             return None, HTTPStatus.BAD_REQUEST
         if length > MAX_BODY_BYTES:
+            self.close_connection = True
             return None, HTTPStatus.REQUEST_ENTITY_TOO_LARGE
-        return self.rfile.read(length), None
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self.close_connection = True
+            return None, HTTPStatus.BAD_REQUEST
+        return data, None
 
     def _send_bytes(
         self,
@@ -751,7 +810,9 @@ class _MCPHandler(BaseHTTPRequestHandler):
         body: bytes,
         *,
         headers: dict[str, str] | None = None,
+        detail: str | None = None,
     ) -> None:
+        self._trace_request(int(status), detail=detail)
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -768,9 +829,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
         payload: object,
         *,
         headers: dict[str, str] | None = None,
+        detail: str | None = None,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(status, "application/json; charset=utf-8", body, headers=headers)
+        self._send_bytes(status, "application/json; charset=utf-8", body, headers=headers, detail=detail)
 
     def _send_html(self, status: int, body_html: str) -> None:
         self._send_bytes(
@@ -781,6 +843,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
         )
 
     def _send_redirect(self, location: str) -> None:
+        self._trace_request(int(HTTPStatus.FOUND))
         self.send_response(HTTPStatus.FOUND)
         self.send_header("Location", location)
         self.send_header("Content-Length", "0")
@@ -1020,6 +1083,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
                     headers=self._mcp_cors_headers({"Allow": "POST, DELETE, OPTIONS"}),
                 )
                 return
+            self._trace_request(int(HTTPStatus.OK), detail="sse")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -1246,14 +1310,28 @@ class _MCPHandler(BaseHTTPRequestHandler):
                         extra_headers["Mcp-Session-Id"] = new_sid
                     if resp is not None:
                         responses.append(resp)
+                methods = ",".join(
+                    str(item.get("method") or "?") if isinstance(item, dict) else "invalid"
+                    for item in msg[:8]
+                )
                 if not responses:
                     self._send_bytes(
-                        HTTPStatus.ACCEPTED, "text/plain", b"", headers=self._mcp_cors_headers(extra_headers)
+                        HTTPStatus.ACCEPTED,
+                        "text/plain",
+                        b"",
+                        headers=self._mcp_cors_headers(extra_headers),
+                        detail=methods,
                     )
                     return
-                self._send_json(HTTPStatus.OK, responses, headers=self._mcp_cors_headers(extra_headers))
+                self._send_json(
+                    HTTPStatus.OK,
+                    responses,
+                    headers=self._mcp_cors_headers(extra_headers),
+                    detail=methods,
+                )
                 return
 
+            method_name = str(msg.get("method") or "?") if isinstance(msg, dict) else "invalid"
             resp, new_sid = st.handle_jsonrpc(msg, session_id=req_sid)
             if new_sid:
                 extra_headers["Mcp-Session-Id"] = new_sid
@@ -1261,10 +1339,19 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 extra_headers["Mcp-Session-Id"] = req_sid
             if resp is None:
                 self._send_bytes(
-                    HTTPStatus.ACCEPTED, "text/plain", b"", headers=self._mcp_cors_headers(extra_headers)
+                    HTTPStatus.ACCEPTED,
+                    "text/plain",
+                    b"",
+                    headers=self._mcp_cors_headers(extra_headers),
+                    detail=method_name,
                 )
                 return
-            self._send_json(HTTPStatus.OK, resp, headers=self._mcp_cors_headers(extra_headers))
+            self._send_json(
+                HTTPStatus.OK,
+                resp,
+                headers=self._mcp_cors_headers(extra_headers),
+                detail=method_name,
+            )
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -1282,6 +1369,7 @@ class MCPGatewayServer:
         public_url: str | None = None,
         state_dir: str | pathlib.Path | None = None,
         passphrase: str | None = None,
+        verbose: bool = False,
     ):
         self._httpd = _MCPHTTPServer((host, port), _MCPHandler, None)  # type: ignore[arg-type]
         self.host, self.port = self._httpd.server_address[:2]
@@ -1291,6 +1379,7 @@ class MCPGatewayServer:
             public_url=resolved_public,
             state_dir=state_dir,
             passphrase=passphrase,
+            verbose=verbose,
         )
         self._httpd.gateway_state = self.state
         self._thread: threading.Thread | None = None
@@ -1352,6 +1441,7 @@ def main(argv: list[str] | None = None) -> int:
         public_url=args.public_url,
         state_dir=args.state_dir,
         passphrase=passphrase,
+        verbose=True,
     ).serve_in_background()
     print(
         f"[mcp_server] listening on {srv.base_url} public_url={srv.state.public_url} "

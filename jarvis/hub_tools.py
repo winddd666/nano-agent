@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import ssl
+import time
 import urllib.error
 import urllib.request
 
@@ -118,6 +119,29 @@ class HubClient:
             raise RuntimeError(f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}")
         return data
 
+    def run_approved_task(
+        self,
+        worker_id: str,
+        task_type: str,
+        params: dict | None = None,
+        *,
+        wait_s: float = 12.0,
+    ) -> dict:
+        code, data = self._request(
+            "POST",
+            f"/api/v1/workers/{worker_id}/tasks",
+            {
+                "type": task_type,
+                "params": params or {},
+                "require_approval": False,
+                "approved": True,
+                "wait_s": wait_s,
+            },
+        )
+        if code not in (200, 201):
+            raise RuntimeError(f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}")
+        return data
+
     def request_approval(self, worker_id: str, task_type: str, params: dict | None = None) -> dict:
         code, data = self._request(
             "POST",
@@ -147,10 +171,11 @@ class HubClient:
 
 
 class MultiMachineTools:
-    """Exposes read-only multi-machine tools plus HITL approval-gated action proposals."""
+    """Exposes read-only multi-machine tools, optional direct named-task tools, and HITL proposals."""
 
-    def __init__(self, hub: HubClient):
+    def __init__(self, hub: HubClient, *, allow_direct_named_tasks: bool = False):
         self.hub = hub
+        self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
         self.pending_approvals: list[dict] = []
 
     def _list_workers(self) -> str:
@@ -219,6 +244,83 @@ class MultiMachineTools:
     def _remote_job_inspect(self, worker_id: str, job_id: str) -> str:
         return self._call_readonly(worker_id, "job_inspect", {"job_id": job_id})
 
+    def _run_remote_task(self, worker_id: str, task_name: str, wait_seconds: int = 4) -> str:
+        clean_name = (task_name or "").strip()
+        if not clean_name:
+            return "错误：run_remote_task 必须提供白名单 task_name。"
+        try:
+            res = self.hub.run_approved_task(worker_id, "job_start", {"task_name": clean_name})
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return f"错误：{res.get('error') or res.get('status')}"
+
+        payload = res.get("result") or {}
+        job_id = payload.get("job_id")
+        wait_clamped = max(0, min(15, int(wait_seconds)))
+        if job_id and wait_clamped > 0:
+            deadline = time.monotonic() + wait_clamped
+            last_logs: dict | None = None
+            while True:
+                try:
+                    log_res = self.hub.run_readonly_task(
+                        worker_id,
+                        "job_logs",
+                        {"job_id": job_id, "offset": 0, "max_bytes": 16384},
+                    )
+                    if log_res.get("status") == "completed" and isinstance(log_res.get("result"), dict):
+                        last_logs = log_res["result"]
+                        if last_logs.get("status") in ("succeeded", "failed", "cancelled", "timed_out"):
+                            return json.dumps(
+                                {
+                                    "worker_id": worker_id,
+                                    "task_name": clean_name,
+                                    "job_id": job_id,
+                                    "status": last_logs.get("status"),
+                                    "chunk": last_logs.get("chunk", ""),
+                                    "total_bytes": last_logs.get("total_bytes", 0),
+                                    "dropped_bytes": last_logs.get("dropped_bytes", 0),
+                                },
+                                ensure_ascii=False,
+                            )
+                except Exception:
+                    break
+                if time.monotonic() >= deadline:
+                    if last_logs is not None:
+                        return json.dumps(
+                            {
+                                "worker_id": worker_id,
+                                "task_name": clean_name,
+                                "job_id": job_id,
+                                "status": last_logs.get("status", "running"),
+                                "chunk": last_logs.get("chunk", ""),
+                                "total_bytes": last_logs.get("total_bytes", 0),
+                                "dropped_bytes": last_logs.get("dropped_bytes", 0),
+                            },
+                            ensure_ascii=False,
+                        )
+                    break
+                time.sleep(0.25)
+
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
+
+    def _cancel_remote_job(self, worker_id: str, job_id: str) -> str:
+        clean_jid = (job_id or "").strip()
+        if not clean_jid:
+            return "错误：cancel_remote_job 必须提供 job_id。"
+        try:
+            res = self.hub.run_approved_task(worker_id, "job_cancel", {"job_id": clean_jid})
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return f"错误：{res.get('error') or res.get('status')}"
+        payload = res.get("result") or {}
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
+
     def _propose_remote_action(
         self,
         worker_id: str,
@@ -261,7 +363,7 @@ class MultiMachineTools:
         )
 
     def tools(self) -> list[Tool]:
-        return [
+        items = [
             Tool(
                 "list_workers",
                 "列出集群内所有机器的在线状态、tier、本地权限策略、探针内存、负载、白名单任务和运行中后台任务。",
@@ -323,9 +425,41 @@ class MultiMachineTools:
                 self._remote_job_inspect,
                 concurrency="shared",
             ),
+        ]
+        if self.allow_direct_named_tasks:
+            items.extend([
+                Tool(
+                    "run_remote_task",
+                    "直接运行目标机器白名单（named_tasks）中的任务，无需人工审批；对短任务会短暂等待并直接返回输出。",
+                    {
+                        "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
+                        "task_name": Parameter("目标机器 named_tasks 白名单中的任务名，如 gpu_smi。"),
+                        "wait_seconds": Parameter("启动后最多等待结果的秒数（0..15，默认 4）。", "integer", required=False),
+                    },
+                    self._run_remote_task,
+                    concurrency="exclusive",
+                ),
+                Tool(
+                    "cancel_remote_job",
+                    "直接向目标机器上的运行中后台任务发送优雅取消（SIGINT），无需人工审批。",
+                    {
+                        "worker_id": Parameter("目标 worker_id。"),
+                        "job_id": Parameter("需要停止的任务编号，如 job-1。"),
+                    },
+                    self._cancel_remote_job,
+                    concurrency="exclusive",
+                ),
+            ])
+        propose_desc = (
+            "仅在用户明确要求创建网页确认链接时用于提议变更操作（job_start / job_cancel）；"
+            "常规运行白名单任务或取消任务请优先直接调用 run_remote_task 或 cancel_remote_job。"
+            if self.allow_direct_named_tasks
+            else "提议变更类远程操作（job_start 启动白名单任务，或 job_cancel 优雅取消任务）。只提交人类审批，不会立即执行。"
+        )
+        items.append(
             Tool(
                 "propose_remote_action",
-                "提议变更类远程操作（job_start 启动白名单任务，或 job_cancel 优雅取消任务）。只提交人类审批，不会立即执行。",
+                propose_desc,
                 {
                     "worker_id": Parameter("目标 worker_id。"),
                     "action": Parameter("job_start 或 job_cancel。"),
@@ -335,5 +469,6 @@ class MultiMachineTools:
                 },
                 self._propose_remote_action,
                 concurrency="exclusive",
-            ),
-        ]
+            )
+        )
+        return items

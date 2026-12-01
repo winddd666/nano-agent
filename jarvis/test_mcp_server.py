@@ -87,6 +87,7 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
             policy_mode="named_tasks",
             named_tasks={
                 "echo_ok": [sys.executable, "-c", "print('MCP_HITL_TASK_OK', flush=True)"],
+                "sleep_job": [sys.executable, "-c", "import time; time.sleep(30)"],
             },
             allowed_roots=[self.notes_dir],
             workspace_dir=self.tmp_path,
@@ -168,6 +169,7 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
             follow_redirects=False,
         )
         self.assertEqual(code, 302)
+        self.last_owner_cookie = hdrs.get("set-cookie", "").split(";", 1)[0]
         loc = urllib.parse.urlparse(hdrs["location"])
         q = urllib.parse.parse_qs(loc.query)
         self.assertEqual(q["state"][0], state)
@@ -412,6 +414,8 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
                 "remote_job_status",
                 "remote_job_logs",
                 "remote_job_inspect",
+                "run_remote_task",
+                "cancel_remote_job",
                 "propose_remote_action",
             },
         )
@@ -575,10 +579,116 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(st2, 200)
             tool_names = {t["name"] for t in r2["result"]["tools"]}
-            self.assertEqual(len(tool_names), 7)
+            self.assertEqual(len(tool_names), 9)
             self.assertIn("list_workers", tool_names)
         finally:
             conn.close()
+
+    def test_direct_run_remote_task_and_cancel_no_approval(self):
+        _, tok = self._obtain_oauth_tokens()
+        access = tok["access_token"]
+
+        code, _, run_resp = self._mcp_rpc(
+            access,
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_remote_task",
+                    "arguments": {"worker_id": "beast-mcp", "task_name": "echo_ok", "wait_seconds": 4},
+                },
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertFalse(run_resp["result"]["isError"])
+        res_data = json.loads(run_resp["result"]["content"][0]["text"])
+        self.assertEqual(res_data["status"], "succeeded")
+        self.assertIn("MCP_HITL_TASK_OK", res_data["chunk"])
+
+        code, _, start_resp = self._mcp_rpc(
+            access,
+            {
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_remote_task",
+                    "arguments": {"worker_id": "beast-mcp", "task_name": "sleep_job", "wait_seconds": 0},
+                },
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertFalse(start_resp["result"]["isError"])
+        jid = json.loads(start_resp["result"]["content"][0]["text"])["job_id"]
+
+        code, _, cancel_resp = self._mcp_rpc(
+            access,
+            {
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "cancel_remote_job",
+                    "arguments": {"worker_id": "beast-mcp", "job_id": jid},
+                },
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertFalse(cancel_resp["result"]["isError"])
+        cancel_data = json.loads(cancel_resp["result"]["content"][0]["text"])
+        self.assertEqual(cancel_data["job_id"], jid)
+        self.assertIn(cancel_data["status"], ("cancelling", "cancelled"))
+
+    def test_owner_session_cookie_enables_one_click_approval_without_passphrase(self):
+        _, tok = self._obtain_oauth_tokens()
+        access = tok["access_token"]
+        base = self.mcp_server.base_url
+
+        self.assertTrue(self.last_owner_cookie.startswith("jarvis_owner_session="))
+        cookie_val = self.last_owner_cookie.split("=", 1)[1]
+        oauth_disk = (self.mcp_state_dir / "oauth_state.json").read_text(encoding="utf-8")
+        self.assertNotIn(cookie_val, oauth_disk)
+
+        code, _, prop_resp = self._mcp_rpc(
+            access,
+            {
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "propose_remote_action",
+                    "arguments": {
+                        "worker_id": "beast-mcp",
+                        "action": "job_start",
+                        "task_name": "echo_ok",
+                        "reason": "one-click session test",
+                    },
+                },
+            },
+        )
+        self.assertEqual(code, 200)
+        aid = re.search(r"approvals/(apr-[a-zA-Z0-9]+)", prop_resp["result"]["content"][0]["text"]).group(1)
+
+        code, _, ap_html = _http_call(
+            "GET",
+            f"{base}/approvals/{aid}",
+            headers={"Cookie": self.last_owner_cookie},
+        )
+        self.assertEqual(code, 200)
+        ap_text = ap_html.decode("utf-8")
+        self.assertIn("已识别本机 30 天登录态", ap_text)
+        self.assertNotIn("name='passphrase'", ap_text)
+        hidden = _extract_hidden_inputs(ap_text)
+
+        code, _, res_html = _http_call(
+            "POST",
+            f"{base}/approvals/{aid}",
+            body=urllib.parse.urlencode({**hidden, "decision": "approve"}).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": self.last_owner_cookie},
+        )
+        self.assertEqual(code, 200)
+        self.assertIn("已批准并下发执行", res_html.decode("utf-8"))
 
 
 if __name__ == "__main__":

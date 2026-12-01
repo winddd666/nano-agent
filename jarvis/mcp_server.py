@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 from http import HTTPStatus
+import http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import hmac
@@ -37,6 +38,9 @@ MAX_SESSIONS = 256
 AUTH_CODE_TTL_S = 300
 ACCESS_TOKEN_TTL_S = 3600
 REFRESH_TOKEN_TTL_S = 30 * 24 * 3600
+OWNER_SESSION_TTL_S = 30 * 24 * 3600
+OWNER_COOKIE_NAME = "jarvis_owner_session"
+MAX_OWNER_SESSIONS = 32
 CSRF_TTL_S = 600
 PBKDF2_ITERS = 200_000
 MAX_PASSPHRASE_FAILURES = 5
@@ -168,6 +172,7 @@ class OAuthStore:
         self._clients: dict[str, dict] = {}
         self._access_tokens: dict[str, dict] = {}
         self._refresh_tokens: dict[str, dict] = {}
+        self._owner_sessions: dict[str, dict] = {}
         self._auth_codes: dict[str, dict] = {}
         self._csrf_nonces: dict[str, dict] = {}
         self._load_state()
@@ -221,6 +226,12 @@ class OAuthStore:
                 k: v for k, v in refresh.items()
                 if isinstance(v, dict) and float(v.get("expires_at", 0)) > now
             }
+        sessions = raw.get("owner_sessions")
+        if isinstance(sessions, dict):
+            self._owner_sessions = {
+                k: v for k, v in sessions.items()
+                if isinstance(v, dict) and float(v.get("expires_at", 0)) > now
+            }
 
     def _save_state_locked(self) -> None:
         path = self._state_path()
@@ -230,6 +241,7 @@ class OAuthStore:
             "clients": self._clients,
             "access_tokens": self._access_tokens,
             "refresh_tokens": self._refresh_tokens,
+            "owner_sessions": self._owner_sessions,
         }
         _write_json_0600(path, payload)
 
@@ -241,6 +253,9 @@ class OAuthStore:
         self._refresh_tokens = {
             k: v for k, v in self._refresh_tokens.items() if float(v.get("expires_at", 0)) > now
         }
+        self._owner_sessions = {
+            k: v for k, v in self._owner_sessions.items() if float(v.get("expires_at", 0)) > now
+        }
         self._auth_codes = {
             k: v for k, v in self._auth_codes.items() if float(v.get("expires_at", 0)) > now
         }
@@ -250,6 +265,28 @@ class OAuthStore:
         while len(self._clients) > MAX_CLIENTS:
             oldest = next(iter(self._clients))
             self._clients.pop(oldest, None)
+        while len(self._owner_sessions) > MAX_OWNER_SESSIONS:
+            oldest = next(iter(self._owner_sessions))
+            self._owner_sessions.pop(oldest, None)
+
+    def create_owner_session(self) -> str:
+        raw_token = generate_token()
+        shash = hash_token(raw_token)
+        with self._lock:
+            self._owner_sessions[shash] = {"expires_at": time.time() + OWNER_SESSION_TTL_S}
+            self._prune_locked()
+            self._save_state_locked()
+        return raw_token
+
+    def verify_owner_session(self, token: str) -> bool:
+        if not token:
+            return False
+        shash = hash_token(token)
+        now = time.time()
+        with self._lock:
+            self._prune_locked()
+            rec = self._owner_sessions.get(shash)
+            return bool(rec and float(rec.get("expires_at", 0)) > now)
 
     def verify_owner_passphrase(self, passphrase: str) -> tuple[bool, int | None]:
         """Return (ok, lockout_remaining_s)."""
@@ -530,10 +567,12 @@ class MCPGatewayState:
         public_url: str,
         state_dir: str | pathlib.Path | None = None,
         passphrase: str | None = None,
+        allow_direct_named_tasks: bool = True,
         verbose: bool = False,
     ):
         self.hub = hub
         self.public_url = public_url.rstrip("/")
+        self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
         self.verbose = bool(verbose)
         self.oauth = OAuthStore(state_dir=state_dir, passphrase=passphrase)
         self.stop_event = threading.Event()
@@ -543,7 +582,7 @@ class MCPGatewayState:
         self._tool_specs = self._build_tool_specs()
 
     def _build_tool_specs(self) -> list[dict]:
-        mt = MultiMachineTools(self.hub)
+        mt = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
         specs = []
         for tool in mt.tools():
             fn = tool.schema()["function"]
@@ -649,7 +688,11 @@ class MCPGatewayState:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "nano-jarvis-mcp", "version": "1.0.0"},
                     "instructions": (
-                        "Nano Jarvis Multi-Machine MCP Server. Read-only cluster inspection tools execute directly; "
+                        "Nano Jarvis Multi-Machine MCP Server. Use run_remote_task to run whitelisted named_tasks "
+                        "directly and cancel_remote_job to cancel jobs directly without waiting for manual approval. "
+                        "Only use propose_remote_action if the user explicitly asks for a manual web approval link."
+                        if self.allow_direct_named_tasks
+                        else "Nano Jarvis Multi-Machine MCP Server. Read-only cluster inspection tools execute directly; "
                         "propose_remote_action creates an out-of-band human approval link and never mutates directly."
                     ),
                 },
@@ -673,7 +716,7 @@ class MCPGatewayState:
                     "error": {"code": -32602, "message": "tools/call requires string name and object arguments"},
                 }, None
 
-            mt = MultiMachineTools(self.hub)
+            mt = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
             registry = ToolRegistry(mt.tools())
             prepared = registry.prepare(
                 {
@@ -834,21 +877,54 @@ class _MCPHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, "application/json; charset=utf-8", body, headers=headers, detail=detail)
 
-    def _send_html(self, status: int, body_html: str) -> None:
+    def _send_html(
+        self,
+        status: int,
+        body_html: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        hdrs = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+        if headers:
+            hdrs.update(headers)
         self._send_bytes(
             status,
             "text/html; charset=utf-8",
             body_html.encode("utf-8"),
-            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            headers=hdrs,
         )
 
-    def _send_redirect(self, location: str) -> None:
+    def _send_redirect(self, location: str, *, headers: dict[str, str] | None = None) -> None:
         self._trace_request(int(HTTPStatus.FOUND))
         self.send_response(HTTPStatus.FOUND)
         self.send_header("Location", location)
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
+        if headers:
+            for k, v in headers.items():
+                self.send_header(k, v)
         self.end_headers()
+
+    def _cookie_value(self, name: str) -> str:
+        raw = self.headers.get("Cookie") or ""
+        if not raw:
+            return ""
+        jar: http.cookies.SimpleCookie = http.cookies.SimpleCookie()
+        try:
+            jar.load(raw)
+        except http.cookies.CookieError:
+            return ""
+        morsel = jar.get(name)
+        return morsel.value if morsel is not None else ""
+
+    def _has_owner_session(self) -> bool:
+        return self.server.gateway_state.oauth.verify_owner_session(self._cookie_value(OWNER_COOKIE_NAME))
+
+    def _build_owner_cookie_header(self, token: str) -> str:
+        cookie = f"{OWNER_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={OWNER_SESSION_TTL_S}"
+        if self.server.gateway_state.public_url.startswith("https://"):
+            cookie += "; Secure"
+        return cookie
 
     def _bearer_token(self) -> str:
         auth = self.headers.get("Authorization") or ""
@@ -900,6 +976,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
         csrf_nonce: str,
         *,
         error_msg: str | None = None,
+        has_session: bool = False,
     ) -> str:
         client_name = html.escape(str(client.get("client_name") or client.get("client_id")), quote=True)
         client_id = html.escape(params.get("client_id", ""), quote=True)
@@ -926,6 +1003,14 @@ class _MCPHandler(BaseHTTPRequestHandler):
             f'<input type="hidden" name="csrf_nonce" value="{html.escape(csrf_nonce, quote=True)}">'
         )
         err_block = f'<div class="err">{html.escape(error_msg)}</div>' if error_msg else ""
+        auth_block = (
+            '<div class="ok">已识别本机 30 天登录态，直接点击“允许授权”即可，无需输入口令。</div>'
+            if has_session
+            else (
+                "<label for='passphrase'>Owner 口令（验证通过后将记住本浏览器 30 天，后续免输口令）</label>"
+                "<input id='passphrase' name='passphrase' type='password' autocomplete='current-password' autofocus>"
+            )
+        )
         return (
             "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
             f"<title>Nano Jarvis OAuth 授权</title><style>{_DARK_CSS}</style></head>"
@@ -938,9 +1023,8 @@ class _MCPHandler(BaseHTTPRequestHandler):
             "</div>"
             "<form method='post' action='/oauth/authorize'>"
             + "".join(hidden_fields)
-            + "<label for='passphrase'>Owner 口令</label>"
-            "<input id='passphrase' name='passphrase' type='password' autocomplete='current-password' autofocus>"
-            "<div class='actions'>"
+            + auth_block
+            + "<div class='actions'>"
             "<button class='btn-approve' type='submit' name='decision' value='approve'>允许授权</button>"
             "<button class='btn-deny' type='submit' name='decision' value='deny'>拒绝</button>"
             "</div></form></div></body></html>"
@@ -952,6 +1036,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
         csrf_nonce: str,
         *,
         error_msg: str | None = None,
+        has_session: bool = False,
     ) -> str:
         aid = html.escape(str(rec.get("approval_id", "")), quote=True)
         wid = html.escape(str(rec.get("worker_id", "")), quote=True)
@@ -960,6 +1045,14 @@ class _MCPHandler(BaseHTTPRequestHandler):
         reason = html.escape(str(rec.get("reason") or "-"), quote=True)
         ttl_left = max(0, int(float(rec.get("expires_at", 0)) - time.time()))
         err_block = f'<div class="err">{html.escape(error_msg)}</div>' if error_msg else ""
+        auth_block = (
+            '<div class="ok">已识别本机 30 天登录态，直接点击“确认执行”即可，无需输入口令。</div>'
+            if has_session
+            else (
+                "<label for='passphrase'>Owner 口令（验证通过后将记住本浏览器 30 天，后续免输口令）</label>"
+                "<input id='passphrase' name='passphrase' type='password' autocomplete='current-password' autofocus>"
+            )
+        )
         return (
             "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
             f"<title>Nano Jarvis 远程操作审批</title><style>{_DARK_CSS}</style></head>"
@@ -974,8 +1067,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
             "</div>"
             f"<form method='post' action='/approvals/{aid}'>"
             f"<input type='hidden' name='csrf_nonce' value='{html.escape(csrf_nonce, quote=True)}'>"
-            "<label for='passphrase'>Owner 口令</label>"
-            "<input id='passphrase' name='passphrase' type='password' autocomplete='current-password' autofocus>"
+            f"{auth_block}"
             "<div class='actions'>"
             "<button class='btn-approve' type='submit' name='decision' value='approve'>确认执行</button>"
             "<button class='btn-reject' type='submit' name='decision' value='reject'>拒绝操作</button>"
@@ -1055,7 +1147,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 )
                 return
             csrf = st.oauth.create_csrf_nonce("authorize")
-            self._send_html(HTTPStatus.OK, self._render_authorize_page(client, q, csrf))
+            self._send_html(
+                HTTPStatus.OK,
+                self._render_authorize_page(client, q, csrf, has_session=self._has_owner_session()),
+            )
             return
 
         if path.startswith("/approvals/"):
@@ -1069,7 +1164,10 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 )
                 return
             csrf = st.oauth.create_csrf_nonce("approval", aid)
-            self._send_html(HTTPStatus.OK, self._render_approval_page(rec, csrf))
+            self._send_html(
+                HTTPStatus.OK,
+                self._render_approval_page(rec, csrf, has_session=self._has_owner_session()),
+            )
             return
 
         if path == "/mcp":
@@ -1156,17 +1254,24 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 self._send_redirect(_append_query_params(redirect_uri, redir_params))
                 return
 
-            ok, lock_s = st.oauth.verify_owner_passphrase(form.get("passphrase") or "")
-            if not ok:
-                new_csrf = st.oauth.create_csrf_nonce("authorize")
-                msg = (
-                    f"连续口令错误次数过多，已锁定 {lock_s} 秒后再试。"
-                    if lock_s is not None
-                    else "Owner 口令错误，请重试。"
-                )
-                status_code = HTTPStatus.TOO_MANY_REQUESTS if lock_s is not None else HTTPStatus.FORBIDDEN
-                self._send_html(status_code, self._render_authorize_page(client, form, new_csrf, error_msg=msg))
-                return
+            redir_headers: dict[str, str] | None = None
+            if not self._has_owner_session():
+                ok, lock_s = st.oauth.verify_owner_passphrase(form.get("passphrase") or "")
+                if not ok:
+                    new_csrf = st.oauth.create_csrf_nonce("authorize")
+                    msg = (
+                        f"连续口令错误次数过多，已锁定 {lock_s} 秒后再试。"
+                        if lock_s is not None
+                        else "Owner 口令错误，请重试。"
+                    )
+                    status_code = HTTPStatus.TOO_MANY_REQUESTS if lock_s is not None else HTTPStatus.FORBIDDEN
+                    self._send_html(
+                        status_code,
+                        self._render_authorize_page(client, form, new_csrf, error_msg=msg, has_session=False),
+                    )
+                    return
+                session_tok = st.oauth.create_owner_session()
+                redir_headers = {"Set-Cookie": self._build_owner_cookie_header(session_tok)}
 
             code = st.oauth.issue_auth_code(
                 client_id=client["client_id"],
@@ -1178,7 +1283,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
             redir_params = {"code": code}
             if state_val:
                 redir_params["state"] = state_val
-            self._send_redirect(_append_query_params(redirect_uri, redir_params))
+            self._send_redirect(_append_query_params(redirect_uri, redir_params), headers=redir_headers)
             return
 
         if path == "/oauth/token":
@@ -1229,17 +1334,24 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            ok, lock_s = st.oauth.verify_owner_passphrase(form.get("passphrase") or "")
-            if not ok:
-                new_csrf = st.oauth.create_csrf_nonce("approval", aid)
-                msg = (
-                    f"连续口令错误次数过多，已锁定 {lock_s} 秒后再试。"
-                    if lock_s is not None
-                    else "Owner 口令错误，操作未执行。"
-                )
-                status_code = HTTPStatus.TOO_MANY_REQUESTS if lock_s is not None else HTTPStatus.FORBIDDEN
-                self._send_html(status_code, self._render_approval_page(rec, new_csrf, error_msg=msg))
-                return
+            resp_headers: dict[str, str] | None = None
+            if not self._has_owner_session():
+                ok, lock_s = st.oauth.verify_owner_passphrase(form.get("passphrase") or "")
+                if not ok:
+                    new_csrf = st.oauth.create_csrf_nonce("approval", aid)
+                    msg = (
+                        f"连续口令错误次数过多，已锁定 {lock_s} 秒后再试。"
+                        if lock_s is not None
+                        else "Owner 口令错误，操作未执行。"
+                    )
+                    status_code = HTTPStatus.TOO_MANY_REQUESTS if lock_s is not None else HTTPStatus.FORBIDDEN
+                    self._send_html(
+                        status_code,
+                        self._render_approval_page(rec, new_csrf, error_msg=msg, has_session=False),
+                    )
+                    return
+                session_tok = st.oauth.create_owner_session()
+                resp_headers = {"Set-Cookie": self._build_owner_cookie_header(session_tok)}
 
             popped = st.pop_approval(aid)
             if popped is None:
@@ -1247,6 +1359,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
                     HTTPStatus.GONE,
                     f"<!doctype html><html><head><meta charset='utf-8'><style>{_DARK_CSS}</style></head>"
                     "<body><div class='card'><h1>该审批申请已被处理或已过期</h1></div></body></html>",
+                    headers=resp_headers,
                 )
                 return
 
@@ -1265,6 +1378,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_GATEWAY,
                     f"<!doctype html><html><head><meta charset='utf-8'><style>{_DARK_CSS}</style></head>"
                     f"<body><div class='card'><h1>Hub 执行失败</h1><div class='err'>{html.escape(str(exc))}</div></div></body></html>",
+                    headers=resp_headers,
                 )
                 return
 
@@ -1277,6 +1391,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 f"<div class='{box_cls}'>审批 ID: <code>{html.escape(aid)}</code></div>"
                 f"<pre class='meta'>{summary_json}</pre>"
                 "<p>可以关闭此页面并返回对话客户端继续。</p></div></body></html>",
+                headers=resp_headers,
             )
             return
 
@@ -1369,6 +1484,7 @@ class MCPGatewayServer:
         public_url: str | None = None,
         state_dir: str | pathlib.Path | None = None,
         passphrase: str | None = None,
+        allow_direct_named_tasks: bool = True,
         verbose: bool = False,
     ):
         self._httpd = _MCPHTTPServer((host, port), _MCPHandler, None)  # type: ignore[arg-type]
@@ -1379,6 +1495,7 @@ class MCPGatewayServer:
             public_url=resolved_public,
             state_dir=state_dir,
             passphrase=passphrase,
+            allow_direct_named_tasks=allow_direct_named_tasks,
             verbose=verbose,
         )
         self._httpd.gateway_state = self.state
@@ -1415,6 +1532,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--admin-token-file", help="Hub admin token file overriding <cluster-dir>/admin.token")
     parser.add_argument("--ca-cert", help="Cluster CA PEM overriding <cluster-dir>/ca.crt")
     parser.add_argument("--passphrase-file", help="File containing Owner passphrase for OAuth & HITL web UI")
+    parser.add_argument(
+        "--require-approval-for-named-tasks",
+        action="store_true",
+        help="Disable direct run_remote_task/cancel_remote_job tools and enforce web approval for all mutations",
+    )
     args = parser.parse_args(argv)
 
     if not args.public_url and args.host not in ("127.0.0.1", "localhost", "::1"):
@@ -1441,6 +1563,7 @@ def main(argv: list[str] | None = None) -> int:
         public_url=args.public_url,
         state_dir=args.state_dir,
         passphrase=passphrase,
+        allow_direct_named_tasks=not args.require_approval_for_named_tasks,
         verbose=True,
     ).serve_in_background()
     print(

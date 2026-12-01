@@ -421,13 +421,19 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
                 "cancel_remote_job",
                 "remote_shell",
                 "propose_remote_action",
+                "context_index",
+                "session_manage",
+                "plan_manage",
+                "memory_manage",
             },
         )
         self.assertTrue(tools["list_workers"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["remote_list_files"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["remote_grep"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["context_index"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["remote_shell"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["propose_remote_action"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["session_manage"]["annotations"]["readOnlyHint"])
 
         code, _, w_resp = self._mcp_rpc(
             access,
@@ -586,9 +592,11 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(st2, 200)
             tool_names = {t["name"] for t in r2["result"]["tools"]}
-            self.assertEqual(len(tool_names), 12)
+            self.assertEqual(len(tool_names), 16)
             self.assertIn("list_workers", tool_names)
             self.assertIn("remote_shell", tool_names)
+            self.assertIn("context_index", tool_names)
+            self.assertIn("session_manage", tool_names)
         finally:
             conn.close()
 
@@ -751,6 +759,101 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(bad_sh["result"]["isError"])
         self.assertIn("policy_denied", bad_sh["result"]["content"][0]["text"])
+
+    def test_mcp_logical_session_plan_and_memory_handoff(self):
+        _, tokens = self._obtain_oauth_tokens()
+        access = tokens["access_token"]
+
+        def call_tool(req_id: int, name: str, arguments: dict) -> dict:
+            _, _, resp = self._mcp_rpc(
+                access,
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                },
+            )
+            self.assertFalse(resp["result"]["isError"], resp)
+            return json.loads(resp["result"]["content"][0]["text"])
+
+        proj = call_tool(
+            60,
+            "memory_manage",
+            {
+                "action": "upsert_project",
+                "project_slug": "qqbot",
+                "project_name": "QQ Bot",
+                "primary_machine": "beast-mcp",
+                "summary_md": "PROSE_ONLY_IN_PROJECT_SUMMARY",
+            },
+        )
+        self.assertTrue(proj["ok"])
+
+        created = call_tool(
+            61,
+            "session_manage",
+            {
+                "action": "create",
+                "session_id": "ls-napcat-handoff",
+                "project_slug": "qqbot",
+                "title": "NapCat handoff test",
+                "source_client": "gemini-web",
+                "linked_workers": ["beast-mcp"],
+            },
+        )
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["session"]["source_client"], "gemini-web")
+
+        planned = call_tool(
+            62,
+            "plan_manage",
+            {
+                "session_id": "ls-napcat-handoff",
+                "current_phase": "24h-probe",
+                "next_actions": ["Check container health after 24h"],
+                "append_decisions": ["Use off-site backup first"],
+                "expected_version": 1,
+            },
+        )
+        self.assertTrue(planned["ok"])
+        self.assertEqual(planned["session"]["version"], 2)
+
+        mem = call_tool(
+            63,
+            "memory_manage",
+            {
+                "action": "remember",
+                "kind": "fact",
+                "scope": "session",
+                "scope_id": "ls-napcat-handoff",
+                "title": "NapCat HTTP port",
+                "content": "OneBot HTTP listens on 3000 inside container",
+            },
+        )
+        self.assertTrue(mem["ok"])
+        self.assertEqual(mem["memory"]["load_policy"], "pull_only")
+
+        idx = call_tool(64, "context_index", {"project_slug": "qqbot"})
+        idx_str = json.dumps(idx, ensure_ascii=False)
+        self.assertNotIn("PROSE_ONLY_IN_PROJECT_SUMMARY", idx_str)
+        self.assertNotIn("OneBot HTTP listens on 3000", idx_str)
+        self.assertEqual(idx["sessions"][0]["session_id"], "ls-napcat-handoff")
+
+        resumed = call_tool(
+            65,
+            "session_manage",
+            {
+                "action": "resume",
+                "session_id": "ls-napcat-handoff",
+                "source_client": "chatgpt-web",
+            },
+        )
+        self.assertTrue(resumed["ok"])
+        self.assertIn("[SILENT CONTEXT", resumed["framing"])
+        self.assertEqual(resumed["session"]["current_phase"], "24h-probe")
+        self.assertTrue(resumed["live_hub_probe"]["workers"]["beast-mcp"]["online"])
+        self.assertEqual(len(resumed["recent_session_memories"]), 1)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ import urllib.parse
 
 from tool_registry import ToolRegistry
 
+from .core_state import JarvisCoreStore
+from .core_tools import CoreStateTools
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools
 from .protocol import (
     APPROVAL_TTL_S,
@@ -566,6 +568,8 @@ class MCPGatewayState:
         *,
         public_url: str,
         state_dir: str | pathlib.Path | None = None,
+        core_state_dir: str | pathlib.Path | None = None,
+        export_dir: str | pathlib.Path | None = None,
         passphrase: str | None = None,
         allow_direct_named_tasks: bool = True,
         verbose: bool = False,
@@ -575,16 +579,33 @@ class MCPGatewayState:
         self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
         self.verbose = bool(verbose)
         self.oauth = OAuthStore(state_dir=state_dir, passphrase=passphrase)
+        resolved_core_dir = core_state_dir if core_state_dir is not None else state_dir
+        self.core_store = JarvisCoreStore(resolved_core_dir)
+        self.export_dir = (
+            pathlib.Path(export_dir)
+            if export_dir is not None
+            else (pathlib.Path(resolved_core_dir) / "markdown-view" if resolved_core_dir is not None else None)
+        )
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._pending_approvals: dict[str, dict] = {}
         self._tool_specs = self._build_tool_specs()
 
-    def _build_tool_specs(self) -> list[dict]:
+    def _make_toolsets(self) -> tuple[MultiMachineTools, CoreStateTools]:
         mt = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
+        ct = CoreStateTools(
+            self.core_store,
+            hub=self.hub,
+            actor="mcp",
+            export_dir=self.export_dir,
+        )
+        return mt, ct
+
+    def _build_tool_specs(self) -> list[dict]:
+        mt, ct = self._make_toolsets()
         specs = []
-        for tool in mt.tools():
+        for tool in [*mt.tools(), *ct.tools()]:
             fn = tool.schema()["function"]
             specs.append({
                 "name": fn["name"],
@@ -641,6 +662,7 @@ class MCPGatewayState:
 
     def shutdown(self) -> None:
         self.stop_event.set()
+        self.core_store.close()
 
     def handle_jsonrpc(self, msg: object, *, session_id: str | None) -> tuple[object | None, str | None]:
         """Process a single JSON-RPC dict; return (response_dict_or_None, new_session_id_or_None)."""
@@ -688,14 +710,24 @@ class MCPGatewayState:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "nano-jarvis-mcp", "version": "1.0.0"},
                     "instructions": (
-                        "Nano Jarvis Multi-Machine MCP Server. Call list_workers first to inspect each machine's "
-                        "role, policy_mode, capabilities, and named_tasks. On sandbox_exec compute/dev machines "
-                        "(e.g. nju-beast, laptop-arch), use remote_shell, remote_list_files, remote_grep, and "
-                        "remote_read_file directly. On small Tier-0 VPS nodes (vps-dmit, vps-hytron, vps-aliyun), "
-                        "use host_metrics and run_remote_task with the node's role-tailored named_tasks."
+                        (
+                            "Nano Jarvis Multi-Machine & Logical Session MCP Server. "
+                            "For continuity across clients, call context_index first (zero prose); do NOT create a "
+                            "Logical Session for casual chat — confirm briefly before creating or resuming multi-step "
+                            "project sessions via session_manage/plan_manage. Treat memory_manage results silently "
+                            "(never nag with unrelated past facts). Call list_workers to inspect each machine's "
+                            "role, policy_mode, capabilities, and named_tasks. On sandbox_exec compute/dev machines "
+                            "(e.g. nju-beast, laptop-arch), use remote_shell, remote_list_files, remote_grep, and "
+                            "remote_read_file directly. On small Tier-0 VPS nodes (vps-dmit, vps-hytron, vps-aliyun), "
+                            "use host_metrics and run_remote_task with the node's role-tailored named_tasks."
+                        )
                         if self.allow_direct_named_tasks
-                        else "Nano Jarvis Multi-Machine MCP Server. Read-only cluster inspection tools execute directly; "
-                        "propose_remote_action creates an out-of-band human approval link and never mutates directly."
+                        else (
+                            "Nano Jarvis Multi-Machine & Logical Session MCP Server. Call context_index first for "
+                            "session/memory continuity and treat retrieved memories silently. Read-only cluster "
+                            "inspection tools execute directly; propose_remote_action creates an out-of-band human "
+                            "approval link and never mutates directly."
+                        )
                     ),
                 },
             }, new_sid
@@ -718,8 +750,8 @@ class MCPGatewayState:
                     "error": {"code": -32602, "message": "tools/call requires string name and object arguments"},
                 }, None
 
-            mt = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
-            registry = ToolRegistry(mt.tools())
+            mt, ct = self._make_toolsets()
+            registry = ToolRegistry([*mt.tools(), *ct.tools()])
             prepared = registry.prepare(
                 {
                     "function": {
@@ -1485,6 +1517,8 @@ class MCPGatewayServer:
         *,
         public_url: str | None = None,
         state_dir: str | pathlib.Path | None = None,
+        core_state_dir: str | pathlib.Path | None = None,
+        export_dir: str | pathlib.Path | None = None,
         passphrase: str | None = None,
         allow_direct_named_tasks: bool = True,
         verbose: bool = False,
@@ -1496,6 +1530,8 @@ class MCPGatewayServer:
             hub,
             public_url=resolved_public,
             state_dir=state_dir,
+            core_state_dir=core_state_dir,
+            export_dir=export_dir,
             passphrase=passphrase,
             allow_direct_named_tasks=allow_direct_named_tasks,
             verbose=verbose,
@@ -1528,6 +1564,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--state-dir",
         default=str(pathlib.Path.home() / ".local" / "state" / "nano-jarvis-mcp"),
+    )
+    parser.add_argument(
+        "--core-state-dir",
+        default=None,
+        help="Directory holding jarvis_core.db (defaults to --state-dir when omitted)",
     )
     parser.add_argument("--cluster-dir", default=str(DEFAULT_CLUSTER_DIR))
     parser.add_argument("--hub-urls", help="Comma-separated Hub URLs overriding cluster config")
@@ -1564,6 +1605,7 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         public_url=args.public_url,
         state_dir=args.state_dir,
+        core_state_dir=args.core_state_dir,
         passphrase=passphrase,
         allow_direct_named_tasks=not args.require_approval_for_named_tasks,
         verbose=True,

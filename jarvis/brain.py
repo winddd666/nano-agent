@@ -17,6 +17,8 @@ from model import chat as default_chat  # noqa: E402
 from scheduler import ToolScheduler  # noqa: E402
 from tool_registry import ToolRegistry  # noqa: E402
 
+from .core_state import JarvisCoreStore, resolve_deepseek_key  # noqa: E402
+from .core_tools import CoreStateTools  # noqa: E402
 from .hub_tools import HubClient, MultiMachineTools  # noqa: E402
 from .session import MemoryStore, SessionStore  # noqa: E402
 from .skills import SkillStore  # noqa: E402
@@ -34,37 +36,9 @@ _BASE_SYSTEM_PROMPT = """你是个人多机助手 Jarvis（运行于自研 nano-
 3. 变更审批边界（铁律）：
    - 任何启动或取消远程任务（`job_start` / `job_cancel`）都只能调用 `propose_remote_action` 提交待确认申请，绝不会立即执行。
    - 提交后立即结束工具调用，向用户列出待确认动作并请用户回复 `ok`（或 `cancel` 取消）。只有收到系统返回的真实执行结果后，才能说明操作已执行。
-4. 长期记忆：只将用户明确确认或跨会话有长期价值的事实通过 `memory_append` 写入，不记录密钥或瞬时监控读数。"""
-
-
-def resolve_deepseek_key() -> str | None:
-    """Resolve DeepSeek API key from env, ~/.claude/settings.json, or ~/.local/state/yuque-corpus/config.json."""
-    existing = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if existing:
-        return existing
-
-    claude_cfg = pathlib.Path.home() / ".claude" / "settings.json"
-    if claude_cfg.is_file():
-        try:
-            env = json.loads(claude_cfg.read_text(encoding="utf-8")).get("env") or {}
-            if env.get("ANTHROPIC_BASE_URL", "").rstrip("/") == "https://api.deepseek.com/anthropic":
-                tok = str(env.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
-                if tok:
-                    os.environ["DEEPSEEK_API_KEY"] = tok
-                    return tok
-        except (OSError, json.JSONDecodeError, TypeError):
-            pass
-
-    yuque_cfg = pathlib.Path.home() / ".local" / "state" / "yuque-corpus" / "config.json"
-    if yuque_cfg.is_file():
-        try:
-            tok = str(json.loads(yuque_cfg.read_text(encoding="utf-8")).get("DEEPSEEK_API_KEY") or "").strip()
-            if tok:
-                os.environ["DEEPSEEK_API_KEY"] = tok
-                return tok
-        except (OSError, json.JSONDecodeError, TypeError):
-            pass
-    return None
+4. Logical Session 与按需记忆（防唠叨纪律）：
+   - 需要跨会话衔接时先用 `context_index` 看轻量元数据，再按需 `session_manage` / `memory_manage`；闲聊或单步问答绝不创建 Session，开启/恢复多步项目前先简短向用户确认。
+   - 取回的背景记忆与旧会话摘要仅作静默参考：当前话题无关时绝不主动提及或反复复述；不记录密钥或瞬时监控读数；修改 `always` 规则或 `forget` 前必须先获用户明确确认。"""
 
 
 @dataclass(frozen=True)
@@ -94,6 +68,7 @@ class JarvisBrain:
         self.hub = hub
         self.state_dir = pathlib.Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.core = JarvisCoreStore(self.state_dir)
         self.memory = MemoryStore(self.state_dir)
         self.sessions = SessionStore(self.state_dir)
         self.skills = SkillStore(skills_dir or DEFAULT_SKILLS_DIR)
@@ -103,9 +78,9 @@ class JarvisBrain:
 
     def _build_system_prompt(self, session_summary: str) -> str:
         parts = [_BASE_SYSTEM_PROMPT]
-        mem_block = self.memory.load_prompt_block()
-        if mem_block:
-            parts.append("\n## 已加载个人长期记忆\n" + mem_block)
+        always_rules = self.core.load_always_rules_block()
+        if always_rules:
+            parts.append("\n## 核心行为规则（always）\n" + always_rules)
         if session_summary:
             parts.append("\n## 本会话较早轮次压缩摘要\n" + session_summary)
         return "\n".join(parts)
@@ -121,9 +96,11 @@ class JarvisBrain:
         self.sessions.append_raw_event(sid, "user", {"content": user_text})
 
         mm_tools = MultiMachineTools(self.hub)
+        core_tools = CoreStateTools(self.core, hub=self.hub, actor="jarvis-brain")
         ctx = RequestContext(self.tool_output_chars)
         registry = ToolRegistry([
             *mm_tools.tools(),
+            *core_tools.tools(),
             *self.skills.tools(),
             *self.memory.tools(),
             ctx.result_tool(),

@@ -159,6 +159,7 @@ class ControlPlaneState:
                 "revoked": bool(rec.get("revoked", False)),
                 "tier": rec.get("tier", "tier1"),
                 "policy_mode": rec.get("policy_mode", "observe_only"),
+                "role": rec.get("role", ""),
                 "capabilities": rec.get("capabilities", []),
                 "named_tasks": rec.get("named_tasks", []),
                 "last_seen": 0.0,
@@ -178,6 +179,7 @@ class ControlPlaneState:
                 "revoked": w["revoked"],
                 "tier": w["tier"],
                 "policy_mode": w["policy_mode"],
+                "role": w.get("role", ""),
                 "capabilities": w["capabilities"],
                 "named_tasks": w["named_tasks"],
             }
@@ -252,6 +254,7 @@ class ControlPlaneState:
                     "revoked": False,
                     "tier": "tier1",
                     "policy_mode": "observe_only",
+                    "role": "",
                     "capabilities": [],
                     "named_tasks": [],
                     "last_seen": 0.0,
@@ -296,6 +299,8 @@ class ControlPlaneState:
             w = self.workers[worker_id]
             w["tier"] = str(body.get("tier") or w["tier"])
             w["policy_mode"] = str(body.get("policy_mode") or w["policy_mode"])
+            if "role" in body:
+                w["role"] = str(body.get("role") or "")[:200]
             w["capabilities"] = list(body.get("capabilities") or [])
             w["named_tasks"] = list(body.get("named_tasks") or [])
             w["metrics"] = dict(body.get("metrics") or {})
@@ -375,6 +380,7 @@ class ControlPlaneState:
             "revoked": w["revoked"],
             "tier": w["tier"],
             "policy_mode": w["policy_mode"],
+            "role": w.get("role", ""),
             "capabilities": w["capabilities"],
             "named_tasks": w["named_tasks"],
             "last_seen": w["last_seen"],

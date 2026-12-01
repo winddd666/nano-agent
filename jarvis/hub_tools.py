@@ -192,6 +192,8 @@ class MultiMachineTools:
                 "online": w.get("online"),
                 "tier": w.get("tier"),
                 "policy_mode": w.get("policy_mode"),
+                "role": w.get("role") or "",
+                "capabilities": w.get("capabilities") or [],
                 "rss_mb": round(rss_kb / 1024, 2) if isinstance(rss_kb, (int, float)) else None,
                 "load1": m.get("load1"),
                 "named_tasks": w.get("named_tasks") or [],
@@ -224,6 +226,66 @@ class MultiMachineTools:
 
     def _remote_read_file(self, worker_id: str, path: str, max_bytes: int = 16384) -> str:
         return self._call_readonly(worker_id, "read_file", {"path": path, "max_bytes": max_bytes})
+
+    def _remote_list_files(
+        self,
+        worker_id: str,
+        path: str = ".",
+        max_entries: int = 120,
+        max_depth: int = 2,
+    ) -> str:
+        return self._call_readonly(
+            worker_id,
+            "list_files",
+            {"path": path, "max_entries": max_entries, "max_depth": max_depth},
+        )
+
+    def _remote_grep(
+        self,
+        worker_id: str,
+        pattern: str,
+        path: str = ".",
+        max_matches: int = 50,
+    ) -> str:
+        return self._call_readonly(
+            worker_id,
+            "grep_files",
+            {"pattern": pattern, "path": path, "max_matches": max_matches},
+        )
+
+    def _remote_shell(
+        self,
+        worker_id: str,
+        command: str,
+        cwd: str | None = None,
+        timeout_s: int = 15,
+        max_bytes: int = 32768,
+    ) -> str:
+        clean_cmd = (command or "").strip()
+        if not clean_cmd:
+            return "错误：remote_shell 必须提供非空 command。"
+        params: dict = {
+            "command": command,
+            "timeout_s": max(1, min(30, int(timeout_s))),
+            "max_bytes": max(1, min(65536, int(max_bytes))),
+        }
+        if cwd and cwd.strip():
+            params["cwd"] = cwd.strip()
+        try:
+            res = self.hub.run_approved_task(
+                worker_id,
+                "shell_exec",
+                params,
+                wait_s=float(params["timeout_s"]) + 5.0,
+            )
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return f"错误：{res.get('error') or res.get('status')}"
+        payload = res.get("result")
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
 
     def _remote_job_status(self, worker_id: str, job_id: str) -> str:
         return self._call_readonly(worker_id, "job_status", {"job_id": job_id})
@@ -271,6 +333,18 @@ class MultiMachineTools:
                     if log_res.get("status") == "completed" and isinstance(log_res.get("result"), dict):
                         last_logs = log_res["result"]
                         if last_logs.get("status") in ("succeeded", "failed", "cancelled", "timed_out"):
+                            if last_logs.get("total_bytes", 0) == 0:
+                                time.sleep(0.08)
+                                try:
+                                    retry_res = self.hub.run_readonly_task(
+                                        worker_id,
+                                        "job_logs",
+                                        {"job_id": job_id, "offset": 0, "max_bytes": 16384},
+                                    )
+                                    if retry_res.get("status") == "completed" and isinstance(retry_res.get("result"), dict):
+                                        last_logs = retry_res["result"]
+                                except Exception:
+                                    pass
                             return json.dumps(
                                 {
                                     "worker_id": worker_id,
@@ -384,13 +458,37 @@ class MultiMachineTools:
             ),
             Tool(
                 "remote_read_file",
-                "在允许读文件的机器（如 laptop-arch）的白名单目录内只读读取相对路径文本。",
+                "在允许读文件的机器（如 nju-beast、laptop-arch）的 allowed_roots 目录内只读读取相对或目录内文本文件。",
                 {
                     "worker_id": Parameter("目标 worker_id。"),
-                    "path": Parameter("白名单目录内的相对文件路径。"),
+                    "path": Parameter("allowed_roots 内的相对文件路径或目录内绝对路径。"),
                     "max_bytes": Parameter("最多读取字节数（1..65536）。", "integer", required=False),
                 },
                 self._remote_read_file,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_list_files",
+                "在开启目录白名单的机器（如 nju-beast、laptop-arch）只读列出文件与目录树。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "path": Parameter("起始目录（默认 '.' 列出全部白名单根目录）。", required=False),
+                    "max_entries": Parameter("最多返回条目数（1..500，默认 120）。", "integer", required=False),
+                    "max_depth": Parameter("递归深度（1..4，默认 2）。", "integer", required=False),
+                },
+                self._remote_list_files,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_grep",
+                "在开启目录白名单的机器（如 nju-beast、laptop-arch）白名单目录内按正则/关键字搜索文件内容。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "pattern": Parameter("搜索关键字或正则表达式。"),
+                    "path": Parameter("起始子目录或文件（默认 '.'）。", required=False),
+                    "max_matches": Parameter("最多返回匹配行数（1..200，默认 50）。", "integer", required=False),
+                },
+                self._remote_grep,
                 concurrency="shared",
             ),
             Tool(
@@ -447,6 +545,19 @@ class MultiMachineTools:
                         "job_id": Parameter("需要停止的任务编号，如 job-1。"),
                     },
                     self._cancel_remote_job,
+                    concurrency="exclusive",
+                ),
+                Tool(
+                    "remote_shell",
+                    "在策略为 sandbox_exec 的机器（如 nju-beast WSL、laptop-arch）上直接执行短 shell 命令查看进程/端口/服务/tmux/Git/脚本并同步返回 stdout/stderr；小型 VPS 会遵循策略拒绝。",
+                    {
+                        "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
+                        "command": Parameter("要执行的 shell 命令。"),
+                        "cwd": Parameter("可选工作目录。", required=False),
+                        "timeout_s": Parameter("超时秒数（1..30，默认 15）。", "integer", required=False),
+                        "max_bytes": Parameter("返回输出最大字节数（1..65536，默认 32768）。", "integer", required=False),
+                    },
+                    self._remote_shell,
                     concurrency="exclusive",
                 ),
             ])

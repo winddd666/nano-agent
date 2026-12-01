@@ -299,6 +299,66 @@ class PythonWorkerIntegrationTests(unittest.TestCase):
             cancelled = self._run_task("exec-py", "job_cancel", {"job_id": job_id})
             self.assertEqual(cancelled["status"], "completed")
             self.assertEqual(cancelled["result"]["status"], "cancelled")
+
+            # named_tasks refuses shell_exec
+            denied_sh = self._run_task("exec-py", "shell_exec", {"command": "echo nope"})
+            self.assertEqual(denied_sh["status"], "failed")
+            self.assertIn("policy_denied", denied_sh["error"])
+        finally:
+            stop.set()
+            t.join(timeout=4.0)
+
+    def test_sandbox_exec_shell_list_and_grep_guardrails(self):
+        tok = self.state.enroll_worker("sbx-py")
+        worker = PythonWorker(
+            server_url=self.server.base_url,
+            worker_id="sbx-py",
+            token=tok,
+            tier="tier2",
+            policy_mode="sandbox_exec",
+            role="Test GPU Sandbox Node",
+            allowed_roots=[self.allowed_dir],
+            workspace_dir=self.tmp_path,
+            poll_timeout_s=2,
+            allow_insecure_http=True,
+        )
+        stop = threading.Event()
+        t = threading.Thread(target=worker.run_forever, args=(stop,), daemon=True)
+        t.start()
+        try:
+            for _ in range(40):
+                _, wdata = _http_req("GET", f"{self.server.base_url}/api/v1/workers", token=self.state.admin_token)
+                if any(w["worker_id"] == "sbx-py" and w["online"] for w in wdata["workers"]):
+                    break
+                time.sleep(0.05)
+
+            wview = next(w for w in self.state.list_workers() if w["worker_id"] == "sbx-py")
+            self.assertEqual(wview["role"], "Test GPU Sandbox Node")
+            self.assertIn("shell_exec", wview["capabilities"])
+
+            listed = self._run_task("sbx-py", "list_files", {"path": "."})
+            self.assertEqual(listed["status"], "completed")
+            self.assertTrue(any(e.endswith("hello.md") for e in listed["result"]["entries"]))
+
+            grepped = self._run_task("sbx-py", "grep_files", {"pattern": "Jarvis", "path": "."})
+            self.assertEqual(grepped["status"], "completed")
+            self.assertTrue(any("Hello Jarvis" in m["text"] for m in grepped["result"]["matches"]))
+
+            trav_ls = self._run_task("sbx-py", "list_files", {"path": "../"})
+            self.assertEqual(trav_ls["status"], "failed")
+
+            ok_sh = self._run_task("sbx-py", "shell_exec", {"command": "echo SHELL_OK"})
+            self.assertEqual(ok_sh["status"], "completed")
+            self.assertEqual(ok_sh["result"]["exit_code"], 0)
+            self.assertIn("SHELL_OK", ok_sh["result"]["stdout"])
+
+            bad_rm = self._run_task("sbx-py", "shell_exec", {"command": "rm -rf /"})
+            self.assertEqual(bad_rm["status"], "failed")
+            self.assertIn("policy_denied", bad_rm["error"])
+
+            bad_ssh = self._run_task("sbx-py", "shell_exec", {"command": "cat ~/.ssh/id_rsa"})
+            self.assertEqual(bad_ssh["status"], "failed")
+            self.assertIn("policy_denied", bad_ssh["error"])
         finally:
             stop.set()
             t.join(timeout=4.0)

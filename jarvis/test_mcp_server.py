@@ -84,7 +84,8 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
             worker_id="beast-mcp",
             token=self.w_tok,
             tier="tier2",
-            policy_mode="named_tasks",
+            policy_mode="sandbox_exec",
+            role="MCP Sandbox Test Node",
             named_tasks={
                 "echo_ok": [sys.executable, "-c", "print('MCP_HITL_TASK_OK', flush=True)"],
                 "sleep_job": [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -411,15 +412,21 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
                 "list_workers",
                 "host_metrics",
                 "remote_read_file",
+                "remote_list_files",
+                "remote_grep",
                 "remote_job_status",
                 "remote_job_logs",
                 "remote_job_inspect",
                 "run_remote_task",
                 "cancel_remote_job",
+                "remote_shell",
                 "propose_remote_action",
             },
         )
         self.assertTrue(tools["list_workers"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["remote_list_files"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["remote_grep"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["remote_shell"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["propose_remote_action"]["annotations"]["readOnlyHint"])
 
         code, _, w_resp = self._mcp_rpc(
@@ -579,8 +586,9 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(st2, 200)
             tool_names = {t["name"] for t in r2["result"]["tools"]}
-            self.assertEqual(len(tool_names), 9)
+            self.assertEqual(len(tool_names), 12)
             self.assertIn("list_workers", tool_names)
+            self.assertIn("remote_shell", tool_names)
         finally:
             conn.close()
 
@@ -689,6 +697,60 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertIn("已批准并下发执行", res_html.decode("utf-8"))
+
+    def test_mcp_remote_list_grep_and_shell(self):
+        _, tok = self._obtain_oauth_tokens()
+        access = tok["access_token"]
+
+        _, _, ls_resp = self._mcp_rpc(
+            access,
+            {
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": {"name": "remote_list_files", "arguments": {"worker_id": "beast-mcp", "path": "."}},
+            },
+        )
+        self.assertFalse(ls_resp["result"]["isError"])
+        self.assertIn("cluster.md", ls_resp["result"]["content"][0]["text"])
+
+        _, _, gp_resp = self._mcp_rpc(
+            access,
+            {
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "tools/call",
+                "params": {"name": "remote_grep", "arguments": {"worker_id": "beast-mcp", "pattern": "RTX 5060 Ti"}},
+            },
+        )
+        self.assertFalse(gp_resp["result"]["isError"])
+        self.assertIn("RTX 5060 Ti online", gp_resp["result"]["content"][0]["text"])
+
+        _, _, sh_resp = self._mcp_rpc(
+            access,
+            {
+                "jsonrpc": "2.0",
+                "id": 53,
+                "method": "tools/call",
+                "params": {"name": "remote_shell", "arguments": {"worker_id": "beast-mcp", "command": "echo MCP_SHELL_OK"}},
+            },
+        )
+        self.assertFalse(sh_resp["result"]["isError"])
+        sh_data = json.loads(sh_resp["result"]["content"][0]["text"])
+        self.assertEqual(sh_data["exit_code"], 0)
+        self.assertIn("MCP_SHELL_OK", sh_data["stdout"])
+
+        _, _, bad_sh = self._mcp_rpc(
+            access,
+            {
+                "jsonrpc": "2.0",
+                "id": 54,
+                "method": "tools/call",
+                "params": {"name": "remote_shell", "arguments": {"worker_id": "beast-mcp", "command": "rm -rf /"}},
+            },
+        )
+        self.assertTrue(bad_sh["result"]["isError"])
+        self.assertIn("policy_denied", bad_sh["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

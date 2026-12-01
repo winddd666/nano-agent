@@ -27,8 +27,11 @@ ALLOWED_TASK_TYPES = (
     "job_inspect",
     "job_cancel",
     "read_file",
+    "list_files",
+    "grep_files",
+    "shell_exec",
 )
-MUTATING_TASK_TYPES = frozenset({"job_start", "job_cancel"})
+MUTATING_TASK_TYPES = frozenset({"job_start", "job_cancel", "shell_exec"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -131,11 +134,55 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
     elif task_type == "read_file":
         rel = clean.get("path")
         if not isinstance(rel, str) or not rel.strip() or "\x00" in rel:
-            raise ValueError("read_file requires non-empty relative path")
+            raise ValueError("read_file requires non-empty path")
         clean["path"] = rel.strip()
         max_bytes = clean.get("max_bytes", 16384)
         if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > MAX_LOG_READ_BYTES:
             raise ValueError(f"read_file max_bytes must be 1..{MAX_LOG_READ_BYTES}")
+        clean["max_bytes"] = max_bytes
+    elif task_type == "list_files":
+        rel = clean.get("path", ".")
+        if not isinstance(rel, str) or "\x00" in rel or len(rel) > 512:
+            raise ValueError("list_files path must be a valid string <= 512 chars")
+        clean["path"] = rel.strip() or "."
+        max_entries = clean.get("max_entries", 120)
+        if type(max_entries) is not int or max_entries < 1 or max_entries > 500:
+            raise ValueError("list_files max_entries must be 1..500")
+        clean["max_entries"] = max_entries
+        max_depth = clean.get("max_depth", 2)
+        if type(max_depth) is not int or max_depth < 1 or max_depth > 4:
+            raise ValueError("list_files max_depth must be 1..4")
+        clean["max_depth"] = max_depth
+    elif task_type == "grep_files":
+        pattern = clean.get("pattern")
+        if not isinstance(pattern, str) or not pattern.strip() or "\x00" in pattern or len(pattern) > 256:
+            raise ValueError("grep_files pattern must be non-empty string <= 256 chars")
+        clean["pattern"] = pattern
+        rel = clean.get("path", ".")
+        if not isinstance(rel, str) or "\x00" in rel or len(rel) > 512:
+            raise ValueError("grep_files path must be a valid string <= 512 chars")
+        clean["path"] = rel.strip() or "."
+        max_matches = clean.get("max_matches", 50)
+        if type(max_matches) is not int or max_matches < 1 or max_matches > 200:
+            raise ValueError("grep_files max_matches must be 1..200")
+        clean["max_matches"] = max_matches
+    elif task_type == "shell_exec":
+        cmd = clean.get("command")
+        if not isinstance(cmd, str) or not cmd.strip() or "\x00" in cmd or len(cmd) > 4096:
+            raise ValueError("shell_exec command must be non-empty string <= 4096 chars")
+        clean["command"] = cmd
+        if "cwd" in clean and clean["cwd"] is not None:
+            cwd = clean["cwd"]
+            if not isinstance(cwd, str) or "\x00" in cwd or len(cwd) > 512:
+                raise ValueError("shell_exec cwd must be string <= 512 chars")
+            clean["cwd"] = cwd.strip()
+        timeout_s = clean.get("timeout_s", 15)
+        if type(timeout_s) is not int or timeout_s < 1 or timeout_s > 30:
+            raise ValueError("shell_exec timeout_s must be 1..30")
+        clean["timeout_s"] = timeout_s
+        max_bytes = clean.get("max_bytes", 32768)
+        if type(max_bytes) is not int or max_bytes < 1 or max_bytes > MAX_LOG_READ_BYTES:
+            raise ValueError(f"shell_exec max_bytes must be 1..{MAX_LOG_READ_BYTES}")
         clean["max_bytes"] = max_bytes
     return clean
 

@@ -688,9 +688,11 @@ class MCPGatewayState:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "nano-jarvis-mcp", "version": "1.0.0"},
                     "instructions": (
-                        "Nano Jarvis Multi-Machine MCP Server. Use run_remote_task to run whitelisted named_tasks "
-                        "directly and cancel_remote_job to cancel jobs directly without waiting for manual approval. "
-                        "Only use propose_remote_action if the user explicitly asks for a manual web approval link."
+                        "Nano Jarvis Multi-Machine MCP Server. Call list_workers first to inspect each machine's "
+                        "role, policy_mode, capabilities, and named_tasks. On sandbox_exec compute/dev machines "
+                        "(e.g. nju-beast, laptop-arch), use remote_shell, remote_list_files, remote_grep, and "
+                        "remote_read_file directly. On small Tier-0 VPS nodes (vps-dmit, vps-hytron, vps-aliyun), "
+                        "use host_metrics and run_remote_task with the node's role-tailored named_tasks."
                         if self.allow_direct_named_tasks
                         else "Nano Jarvis Multi-Machine MCP Server. Read-only cluster inspection tools execute directly; "
                         "propose_remote_action creates an out-of-band human approval link and never mutates directly."

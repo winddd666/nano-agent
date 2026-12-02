@@ -187,7 +187,7 @@ class TelegramBotUnitTests(unittest.TestCase):
         self.assertIn("<blockquote>提示信息</blockquote>", rendered)
         self.assertIn('<pre><code class="language-python">print(1 &lt; 2)</code></pre>', rendered)
 
-    def test_markdown_table_narrow_pre_and_wide_cards(self):
+    def test_markdown_table_renders_as_aligned_pre_block(self):
         narrow = "| Node | State |\n| :--- | :--- |\n| dmit | ok |\n| beast | ok |"
         r_narrow = markdown_to_telegram_html(narrow)
         self.assertIn("<pre>", r_narrow)
@@ -196,10 +196,11 @@ class TelegramBotUnitTests(unittest.TestCase):
         wide = (
             "| 节点 | 状态 | 详细角色说明 |\n"
             "| :--- | :--- | :--- |\n"
-            "| nju-beast | online | RTX 5060 Ti 16GB 算力开发机，运行 Magpie 网关 |\n"
+            "| nju-beast | online | RTX 5060 Ti 16GB 算力开发机 |\n"
         )
         r_wide = markdown_to_telegram_html(wide)
-        self.assertIn("• <b>nju-beast</b> — 状态: online · 详细角色说明:", r_wide)
+        self.assertIn("<pre>", r_wide)
+        self.assertIn("nju-beast | online | RTX 5060 Ti 16GB 算力开发机", r_wide)
         self.assertNotIn("| :--- |", r_wide)
 
     def test_telegram_api_redacts_token_on_network_error(self):

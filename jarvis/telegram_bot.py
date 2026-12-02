@@ -74,35 +74,13 @@ def _format_table_block(headers: list[str], rows: list[list[str]], stash_fn) -> 
         max(_display_width(norm_headers[c]), max((_display_width(r[c]) for r in norm_rows), default=0))
         for c in range(ncols)
     ]
-    total_width = sum(col_widths) + max(0, (ncols - 1) * 3)
-    if total_width <= 42 and ncols <= 4:
-        lines = [
-            " | ".join(_pad_cell(norm_headers[c], col_widths[c]) for c in range(ncols)).rstrip(),
-            "-+-".join("-" * col_widths[c] for c in range(ncols)),
-        ]
-        for r in norm_rows:
-            lines.append(" | ".join(_pad_cell(r[c], col_widths[c]) for c in range(ncols)).rstrip())
-        return stash_fn(f"<pre>{html.escape(chr(10).join(lines))}</pre>")
-
-    # Wide table -> clean bullet cards that never wrap awkwardly on mobile
-    card_lines: list[str] = []
+    lines = [
+        " | ".join(_pad_cell(norm_headers[c], col_widths[c]) for c in range(ncols)).rstrip(),
+        "-+-".join("-" * col_widths[c] for c in range(ncols)),
+    ]
     for r in norm_rows:
-        lead = html.escape(r[0]) if r else ""
-        details = []
-        for c in range(1, ncols):
-            val = r[c].strip()
-            if not val:
-                continue
-            hdr = norm_headers[c].strip()
-            if hdr:
-                details.append(f"{html.escape(hdr)}: {html.escape(val)}")
-            else:
-                details.append(html.escape(val))
-        if details:
-            card_lines.append(f"• <b>{lead}</b> — {' · '.join(details)}")
-        elif lead:
-            card_lines.append(f"• <b>{lead}</b>")
-    return stash_fn("\n".join(card_lines))
+        lines.append(" | ".join(_pad_cell(r[c], col_widths[c]) for c in range(ncols)).rstrip())
+    return stash_fn(f"<pre>{html.escape(chr(10).join(lines))}</pre>")
 
 
 def _convert_markdown_tables(text: str, stash_fn) -> str:

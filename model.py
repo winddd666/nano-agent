@@ -15,11 +15,38 @@ MODEL = "deepseek-flash"
 ENDPOINT = "https://api.deepseek.com/chat/completions"
 
 
-def _api_key():
+def _is_loopback_endpoint(url):
+    lowered = (url or "").strip().lower()
+    return any(
+        lowered.startswith(prefix)
+        for prefix in ("http://127.0.0.1", "http://localhost", "http://[::1]", "https://127.0.0.1", "https://localhost")
+    )
+
+
+def resolve_endpoint():
+    """允许通过 NANO_AGENT_ENDPOINT 覆盖默认 DeepSeek 接口；未设置时保持原行为。"""
+    custom = os.environ.get("NANO_AGENT_ENDPOINT", "").strip()
+    if not custom:
+        return ENDPOINT
+    if custom.rstrip("/").endswith("/chat/completions"):
+        return custom.rstrip("/")
+    return custom.rstrip("/") + "/chat/completions"
+
+
+def resolve_model():
+    """允许通过 NANO_AGENT_MODEL 覆盖默认模型名；未设置时保持原行为。"""
+    custom = os.environ.get("NANO_AGENT_MODEL", "").strip()
+    return custom or MODEL
+
+
+def _api_key(endpoint=None):
     """优先读取环境变量；本机练习复用已有 DeepSeek 配置。"""
-    key = os.environ.get("DEEPSEEK_API_KEY")
-    if key:
-        return key
+    for env_name in ("NANO_AGENT_API_KEY", "DEEPSEEK_API_KEY"):
+        key = os.environ.get(env_name, "").strip()
+        if key:
+            return key
+    if _is_loopback_endpoint(endpoint or resolve_endpoint()):
+        return "local"
     settings_path = Path.home() / ".claude" / "settings.json"
     try:
         env = json.loads(settings_path.read_text())["env"]
@@ -142,23 +169,26 @@ def _stream_message(response, on_event):
 
 def _chat_direct(messages, tools=None, *, stream=False, on_event=None):
     """发送一次请求，返回 assistant 消息字典；调用者负责维护历史。"""
+    endpoint = resolve_endpoint()
+    model_name = resolve_model()
     body = {
-        "model": MODEL,
+        "model": model_name,
         "messages": messages,
         "stream": stream,
-        "thinking": {"type": "disabled"},
         "max_tokens": 2048,
     }
+    if endpoint == ENDPOINT:
+        body["thinking"] = {"type": "disabled"}
     if tools:
         body["tools"] = tools
     if stream:
         body["stream_options"] = {"include_usage": True}
     request = urllib.request.Request(
-        ENDPOINT,
+        endpoint,
         data=json.dumps(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {_api_key()}",
+            "Authorization": f"Bearer {_api_key(endpoint)}",
         },
         method="POST",
     )
@@ -178,7 +208,11 @@ def _chat_direct(messages, tools=None, *, stream=False, on_event=None):
     choice = result["choices"][0]
     if choice["finish_reason"] not in ("stop", "tool_calls"):
         raise RuntimeError(f"模型响应未正常完成：{choice['finish_reason']}")
-    return choice["message"]
+    msg = dict(choice["message"])
+    msg.pop("reasoning_content", None)
+    if msg.get("content") is None:
+        msg["content"] = ""
+    return msg
 
 
 def _chat_worker(connection, messages, tools, stream):

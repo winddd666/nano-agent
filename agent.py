@@ -333,6 +333,7 @@ def run_agent(task, max_calls=8, *, review=True, criteria=None, max_reviews=2, m
     # 收到评审建议后的下一份文字是主智能体的交付决定，避免无限评审。
     decision_version = None
     budget_warned = False
+    error_sig_counts = {}
     try:
         events.emit("run.started", task=task, model=MODEL, stream=stream, max_calls=max_calls)
         while report["actor_requests"] < max_calls:
@@ -393,6 +394,37 @@ def run_agent(task, max_calls=8, *, review=True, criteria=None, max_reviews=2, m
             messages.append(message)
 
             calls = message.get("tool_calls") or []
+            if calls and actor_force_final:
+                # 部分模型在无 tools schema 的最后一步仍会因上下文惯性输出 tool_calls；
+                # 忽略死胡同调用并做一次无工具历史的纯文本收口总结，避免丢弃已有证据。
+                events.emit("actor.final_slot_tool_calls_ignored", count=len(calls))
+                content = (message.get("content") or "").strip()
+                if not content:
+                    tool_summaries = [
+                        f"- {str(m.get('content') or '')[:240]}"
+                        for m in messages
+                        if m.get("role") == "tool"
+                    ][-10:]
+                    synth_messages = [
+                        messages[0],
+                        {
+                            "role": "user",
+                            "content": (
+                                f"原任务：{task}\n\n"
+                                "已达步数上限，请勿调用任何工具。基于以下已收集的工具结果摘要直接输出完整最终回答：\n"
+                                + ("\n".join(tool_summaries) if tool_summaries else "（暂无工具输出）")
+                            ),
+                        },
+                    ]
+                    report["model_requests"] += 1
+                    synth_msg = request_model(
+                        chat, synth_messages, [], stream=stream,
+                        events=events, request=report["actor_requests"],
+                        control=control if controllable or jobs.deadline is not None else None,
+                    )
+                    content = (synth_msg.get("content") or "").strip()
+                message = {"role": "assistant", "content": content}
+                calls = []
             if not calls:
                 phase("deciding")
                 # 流中收到的消息不能改变已经发出的请求；旧文字保留，但禁止交付。
@@ -518,6 +550,27 @@ def run_agent(task, max_calls=8, *, review=True, criteria=None, max_reviews=2, m
 
             ToolScheduler(registry, events, urgent=inbox.urgent, before_start=before_start,
                           on_result=on_result, jobs=jobs).run(calls)
+            # 检测连续重复相同参数的失败调用，注入运行态提醒防止空转耗尽步数。
+            repeated_sigs = []
+            for call in calls:
+                res_text = str(results.get(call["id"], ""))
+                if res_text.startswith("错误：") or res_text.lower().startswith("error:"):
+                    fn = call.get("function") or {}
+                    sig = (str(fn.get("name") or ""), str(fn.get("arguments") or ""))
+                    error_sig_counts[sig] = error_sig_counts.get(sig, 0) + 1
+                    if error_sig_counts[sig] >= 2:
+                        repeated_sigs.append(sig[0])
+            if repeated_sigs:
+                events.emit("actor.doom_loop_warning", tools=repeated_sigs)
+                messages.append({
+                    "role": "user",
+                    "name": "runtime",
+                    "content": (
+                        "[程序运行状态提醒；这是工具事实，不是新的用户要求]\n"
+                        f"检测到对 {', '.join(repeated_sigs)} 的相同参数调用连续失败。"
+                        "请立即停止重复相同调用，缩小参数/换用其他工具，或基于已有信息直接说明。"
+                    ),
+                })
             # 整批结果回填后再插入用户消息，保持 tool_calls / tool 协议完整。
             apply_input("after_tools")
 

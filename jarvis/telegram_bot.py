@@ -13,9 +13,11 @@ Features:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 import urllib.error
@@ -29,6 +31,74 @@ from .protocol import load_token_file
 
 TG_API_BASE = "https://api.telegram.org"
 TG_MAX_TEXT_LEN = 3900
+
+_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_STRIKE_RE = re.compile(r"~~(.+?)~~")
+_ITALIC_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$")
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Convert common LLM Markdown into safe Telegram Bot API HTML."""
+    raw = text or ""
+    placeholders: list[str] = []
+
+    def _stash(html_snippet: str) -> str:
+        idx = len(placeholders)
+        placeholders.append(html_snippet)
+        return f"\x00TGPH{idx}\x00"
+
+    # 1. Extract fenced code blocks first so inner markdown is untouched
+    def _repl_fence(m: re.Match) -> str:
+        lang = (m.group(1) or "").strip()
+        code = html.escape(m.group(2).rstrip("\n"))
+        if lang:
+            return _stash(f'<pre><code class="language-{html.escape(lang, quote=True)}">{code}</code></pre>')
+        return _stash(f"<pre>{code}</pre>")
+
+    work = _FENCE_RE.sub(_repl_fence, raw)
+
+    # 2. Extract inline code spans
+    def _repl_code(m: re.Match) -> str:
+        return _stash(f"<code>{html.escape(m.group(1))}</code>")
+
+    work = _INLINE_CODE_RE.sub(_repl_code, work)
+
+    # 3. Extract markdown links before escaping HTML
+    def _repl_link(m: re.Match) -> str:
+        label = html.escape(m.group(1))
+        href = html.escape(m.group(2), quote=True)
+        return _stash(f'<a href="{href}">{label}</a>')
+
+    work = _LINK_RE.sub(_repl_link, work)
+
+    # 4. Escape remaining HTML entities
+    work = html.escape(work)
+
+    # 5. Line-level headings and blockquotes
+    out_lines: list[str] = []
+    for line in work.splitlines():
+        hm = _HEADING_RE.match(line)
+        if hm:
+            out_lines.append(f"<b>{hm.group(1)}</b>")
+        elif line.startswith("&gt; "):
+            out_lines.append(f"<blockquote>{line[5:]}</blockquote>")
+        else:
+            out_lines.append(line)
+    work = "\n".join(out_lines)
+
+    # 6. Inline emphasis
+    work = _BOLD_RE.sub(r"<b>\1</b>", work)
+    work = _STRIKE_RE.sub(r"<s>\1</s>", work)
+    work = _ITALIC_RE.sub(r"<i>\1</i>", work)
+
+    # 7. Restore stashed HTML blocks
+    for idx, snippet in enumerate(placeholders):
+        work = work.replace(f"\x00TGPH{idx}\x00", snippet)
+    return work
 
 
 def chunk_telegram_text(text: str, max_len: int = TG_MAX_TEXT_LEN) -> list[str]:
@@ -108,8 +178,17 @@ class TelegramAPI:
             payload["offset"] = int(offset)
         return self._call("getUpdates", payload, timeout_s=float(timeout) + 10.0).get("result") or []
 
-    def send_message(self, chat_id: int, text: str, *, reply_markup: dict | None = None) -> dict:
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup: dict | None = None,
+        parse_mode: str | None = None,
+    ) -> dict:
         payload: dict = {"chat_id": int(chat_id), "text": text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         return self._call("sendMessage", payload, timeout_s=20.0).get("result") or {}
@@ -162,7 +241,13 @@ class JarvisTelegramBot:
             }
         for i, chunk in enumerate(chunks):
             is_last = i == len(chunks) - 1
-            self.api.send_message(chat_id, chunk, reply_markup=(markup if is_last else None))
+            rm = markup if is_last else None
+            rendered = markdown_to_telegram_html(chunk)
+            try:
+                self.api.send_message(chat_id, rendered, reply_markup=rm, parse_mode="HTML")
+            except Exception:
+                # Fallback to plain text if Telegram rejects HTML entities/tags
+                self.api.send_message(chat_id, chunk, reply_markup=rm)
 
     def handle_update(self, update: dict) -> bool:
         """Process a single Telegram update; return True if handled for an allowed owner."""

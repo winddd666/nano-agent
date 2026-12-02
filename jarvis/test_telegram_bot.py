@@ -12,7 +12,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from jarvis.brain import BrainReply, JarvisBrain
-from jarvis.telegram_bot import JarvisTelegramBot, TelegramAPI, chunk_telegram_text
+from jarvis.telegram_bot import JarvisTelegramBot, TelegramAPI, chunk_telegram_text, markdown_to_telegram_html
 
 
 class _FakeTGAPI:
@@ -20,8 +20,15 @@ class _FakeTGAPI:
         self.sent: list[dict] = []
         self.callbacks: list[tuple[str, str]] = []
 
-    def send_message(self, chat_id: int, text: str, *, reply_markup: dict | None = None) -> dict:
-        self.sent.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup: dict | None = None,
+        parse_mode: str | None = None,
+    ) -> dict:
+        self.sent.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup, "parse_mode": parse_mode})
         return {"message_id": len(self.sent)}
 
     def answer_callback_query(self, callback_query_id: str, text: str = "") -> None:
@@ -163,6 +170,22 @@ class TelegramBotUnitTests(unittest.TestCase):
                 self.assertEqual(api.sent[-1]["text"], "executed")
             finally:
                 brain.close()
+
+    def test_markdown_to_telegram_html_renders_common_constructs(self):
+        md = (
+            "## 状态概览\n"
+            "- **nju-beast**: `online` <ok>\n"
+            "- *延迟*: ~~旧值~~ [文档](https://example.com/a?x=1&y=2)\n"
+            "> 提示信息\n"
+            "```python\nprint(1 < 2)\n```"
+        )
+        rendered = markdown_to_telegram_html(md)
+        self.assertIn("<b>状态概览</b>", rendered)
+        self.assertIn("<b>nju-beast</b>: <code>online</code> &lt;ok&gt;", rendered)
+        self.assertIn("<i>延迟</i>: <s>旧值</s>", rendered)
+        self.assertIn('<a href="https://example.com/a?x=1&amp;y=2">文档</a>', rendered)
+        self.assertIn("<blockquote>提示信息</blockquote>", rendered)
+        self.assertIn('<pre><code class="language-python">print(1 &lt; 2)</code></pre>', rendered)
 
     def test_telegram_api_redacts_token_on_network_error(self):
         api = TelegramAPI("123456:SUPER_SECRET_TG_TOKEN", api_base="http://127.0.0.1:1", timeout_s=0.2)

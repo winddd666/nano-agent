@@ -19,6 +19,7 @@ import os
 import pathlib
 import re
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -271,6 +272,28 @@ class TelegramAPI:
             payload["reply_markup"] = reply_markup
         return self._call("sendMessage", payload, timeout_s=20.0).get("result") or {}
 
+    def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: dict | None = None,
+        parse_mode: str | None = None,
+    ) -> dict:
+        payload: dict = {"chat_id": int(chat_id), "message_id": int(message_id), "text": text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return self._call("editMessageText", payload, timeout_s=20.0).get("result") or {}
+
+    def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
+        try:
+            self._call("sendChatAction", {"chat_id": int(chat_id), "action": action}, timeout_s=8.0)
+        except Exception:
+            pass
+
     def answer_callback_query(self, callback_query_id: str, text: str = "") -> None:
         payload = {"callback_query_id": callback_query_id}
         if text:
@@ -304,7 +327,14 @@ class JarvisTelegramBot:
         epoch = self._chat_session_epoch.get(chat_id, 0)
         return f"{self.session_prefix}-{chat_id}" if epoch == 0 else f"{self.session_prefix}-{chat_id}-{epoch}"
 
-    def _send_reply(self, chat_id: int, text: str, *, pending_approval: dict | None = None) -> None:
+    def _send_reply(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        pending_approval: dict | None = None,
+        replace_message_id: int | None = None,
+    ) -> None:
         chunks = chunk_telegram_text(text)
         markup = None
         if pending_approval and pending_approval.get("approval_id"):
@@ -321,6 +351,18 @@ class JarvisTelegramBot:
             is_last = i == len(chunks) - 1
             rm = markup if is_last else None
             rendered = markdown_to_telegram_html(chunk)
+            if i == 0 and replace_message_id is not None and hasattr(self.api, "edit_message_text"):
+                try:
+                    self.api.edit_message_text(
+                        chat_id, replace_message_id, rendered, reply_markup=rm, parse_mode="HTML"
+                    )
+                    continue
+                except Exception:
+                    try:
+                        self.api.edit_message_text(chat_id, replace_message_id, chunk, reply_markup=rm)
+                        continue
+                    except Exception:
+                        pass
             try:
                 self.api.send_message(chat_id, rendered, reply_markup=rm, parse_mode="HTML")
             except Exception:
@@ -420,13 +462,43 @@ class JarvisTelegramBot:
             self._send_reply(chat_id, reply.text, pending_approval=reply.pending_approval)
             return True
 
+        placeholder_id: int | None = None
+        stop_typing = threading.Event()
+        typing_thread: threading.Thread | None = None
+        if hasattr(self.api, "send_chat_action"):
+            self.api.send_chat_action(chat_id, "typing")
+            typing_thread = threading.Thread(
+                target=self._keep_typing, args=(chat_id, stop_typing), daemon=True
+            )
+            typing_thread.start()
+        try:
+            ph = self.api.send_message(chat_id, "思考中…")
+            if isinstance(ph, dict) and ph.get("message_id") is not None:
+                placeholder_id = int(ph["message_id"])
+        except Exception:
+            placeholder_id = None
+
         try:
             reply = self.brain.turn(sid, text)
         except Exception as exc:
-            self._send_reply(chat_id, f"执行出错：{exc}")
+            stop_typing.set()
+            self._send_reply(chat_id, f"执行出错：{exc}", replace_message_id=placeholder_id)
             return True
-        self._send_reply(chat_id, reply.text, pending_approval=reply.pending_approval)
+        finally:
+            stop_typing.set()
+            if typing_thread is not None:
+                typing_thread.join(timeout=0.2)
+        self._send_reply(
+            chat_id,
+            reply.text,
+            pending_approval=reply.pending_approval,
+            replace_message_id=placeholder_id,
+        )
         return True
+
+    def _keep_typing(self, chat_id: int, stop_event: threading.Event) -> None:
+        while not stop_event.wait(4.0):
+            self.api.send_chat_action(chat_id, "typing")
 
     def run_forever(self, *, poll_timeout: int = 25) -> None:
         offset: int | None = None

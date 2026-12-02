@@ -18,6 +18,8 @@ from jarvis.telegram_bot import JarvisTelegramBot, TelegramAPI, chunk_telegram_t
 class _FakeTGAPI:
     def __init__(self):
         self.sent: list[dict] = []
+        self.edited: list[dict] = []
+        self.actions: list[tuple[int, str]] = []
         self.callbacks: list[tuple[str, str]] = []
 
     def send_message(
@@ -28,8 +30,29 @@ class _FakeTGAPI:
         reply_markup: dict | None = None,
         parse_mode: str | None = None,
     ) -> dict:
-        self.sent.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup, "parse_mode": parse_mode})
-        return {"message_id": len(self.sent)}
+        mid = len(self.sent) + 1
+        self.sent.append({"message_id": mid, "chat_id": chat_id, "text": text, "reply_markup": reply_markup, "parse_mode": parse_mode})
+        return {"message_id": mid}
+
+    def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: dict | None = None,
+        parse_mode: str | None = None,
+    ) -> dict:
+        rec = {"chat_id": chat_id, "message_id": message_id, "text": text, "reply_markup": reply_markup, "parse_mode": parse_mode}
+        self.edited.append(rec)
+        for m in self.sent:
+            if m["message_id"] == message_id:
+                m.update(rec)
+                break
+        return {"message_id": message_id}
+
+    def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
+        self.actions.append((chat_id, action))
 
     def answer_callback_query(self, callback_query_id: str, text: str = "") -> None:
         self.callbacks.append((callback_query_id, text))
@@ -106,6 +129,8 @@ class TelegramBotUnitTests(unittest.TestCase):
                 self.assertEqual(calls, [("resident", "hello"), ("smart", "plan")])
                 self.assertEqual(api.sent[-2]["text"], "daily answer")
                 self.assertEqual(api.sent[-1]["text"], "smart answer")
+                self.assertEqual(len(api.edited), 2)
+                self.assertTrue(any(act == "typing" for _, act in api.actions))
             finally:
                 brain.close()
 

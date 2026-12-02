@@ -544,6 +544,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--llm-base-url", default=None)
     parser.add_argument("--llm-model", default=None)
     parser.add_argument("--max-calls", type=int, default=16)
+    parser.add_argument(
+        "--require-approval-for-named-tasks",
+        action="store_true",
+        help="Disable direct remote_shell/run_remote_task and require approval for all mutations",
+    )
     args = parser.parse_args(argv)
 
     token = (
@@ -580,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         state_dir=args.state_dir,
         llm_profile=llm_profile,
         extra_system_prompt=TG_EXTRA_SYSTEM_PROMPT,
+        allow_direct_named_tasks=not args.require_approval_for_named_tasks,
         max_calls=args.max_calls,
     )
     api = TelegramAPI(token)

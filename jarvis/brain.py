@@ -28,6 +28,15 @@ from .skills import SkillStore  # noqa: E402
 
 DEFAULT_SKILLS_DIR = pathlib.Path(__file__).resolve().parent / "skills"
 
+_APPROVAL_PROMPT_STRICT = """3. 变更审批边界（铁律）：
+   - 任何启动或取消远程任务（`job_start` / `job_cancel`）都只能调用 `propose_remote_action` 提交待确认申请，绝不会立即执行。
+   - 提交后立即结束工具调用，向用户列出待确认动作并请用户回复 `ok`（或 `cancel` 取消）。只有收到系统返回的真实执行结果后，才能说明操作已执行。"""
+
+_APPROVAL_PROMPT_DIRECT = """3. 远程命令与变更边界：
+   - 在 `sandbox_exec` 节点（如 `nju-beast`、`laptop-arch`）做只读诊断、查进程、跑状态/额度 CLI（如 `magpie`、`nvidia-smi`、`ps`）时，直接调用 `remote_shell` 执行，不要反复向用户索要 `ok`；本地安全墙会自动拦截危险或读取凭据的命令。
+   - 在 Tier-0 VPS 节点上直接使用 `host_metrics` 和白名单 `run_remote_task`。
+   - 仅对高风险破坏性变更或用户明确要求先确认的操作才需停下来请用户确认。"""
+
 _BASE_SYSTEM_PROMPT = """你是个人多机助手 Jarvis（运行于自研 nano-agent 控制内核之上），统一用中文回复。
 核心原则：
 1. 事实纪律：只陈述工具实际返回的在线状态、指标、日志、调用栈和文件内容；严禁编造数字或未调用工具的内容。
@@ -36,9 +45,7 @@ _BASE_SYSTEM_PROMPT = """你是个人多机助手 Jarvis（运行于自研 nano-
    - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`。
    - 读白名单机器文件用 `remote_read_file`；搜文件前先用 `context_index` / `remote_list_files` 锁定具体子目录再 `remote_grep`，避免直接对大根目录全盘正则扫描；若节点返回 `worker_busy` 勿反复重试。
    - 需要操作规范时先 `skill_list` 再按需 `skill_load`；长工具输出若被节选，可用 `read_tool_result` 按字符偏移取回原文。
-3. 变更审批边界（铁律）：
-   - 任何启动或取消远程任务（`job_start` / `job_cancel`）都只能调用 `propose_remote_action` 提交待确认申请，绝不会立即执行。
-   - 提交后立即结束工具调用，向用户列出待确认动作并请用户回复 `ok`（或 `cancel` 取消）。只有收到系统返回的真实执行结果后，才能说明操作已执行。
+{approval_section}
 4. Logical Session 与按需记忆（防唠叨纪律）：
    - 需要跨会话衔接时先用 `context_index` 看轻量元数据，再按需 `session_manage` / `memory_manage`；闲聊或单步问答绝不创建 Session，开启/恢复多步项目前先简短向用户确认。
    - 取回的背景记忆与旧会话摘要仅作静默参考：当前话题无关时绝不主动提及或反复复述；不记录密钥或瞬时监控读数；修改 `always` 规则或 `forget` 前必须先获用户明确确认。"""
@@ -67,6 +74,7 @@ class JarvisBrain:
         llm_profile: LLMProfile | None = None,
         smart_llm_profile: LLMProfile | None = None,
         extra_system_prompt: str = "",
+        allow_direct_named_tasks: bool = False,
         max_calls: int = 16,
         tool_output_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
     ):
@@ -82,6 +90,7 @@ class JarvisBrain:
         self.llm_profile = llm_profile
         self.smart_llm_profile = smart_llm_profile
         self.extra_system_prompt = (extra_system_prompt or "").strip()
+        self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
         self.chat_fn = chat_fn
         self.smart_chat_fn = smart_chat_fn
         self.max_calls = max_calls
@@ -91,7 +100,8 @@ class JarvisBrain:
         self.core.close()
 
     def _build_system_prompt(self, session_summary: str) -> str:
-        parts = [_BASE_SYSTEM_PROMPT]
+        approval_section = _APPROVAL_PROMPT_DIRECT if self.allow_direct_named_tasks else _APPROVAL_PROMPT_STRICT
+        parts = [_BASE_SYSTEM_PROMPT.format(approval_section=approval_section)]
         if self.extra_system_prompt:
             parts.append("\n## 渠道与格式要求\n" + self.extra_system_prompt)
         always_rules = self.core.load_always_rules_block()
@@ -137,7 +147,7 @@ class JarvisBrain:
         sid = state["session_id"]
         self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
-        mm_tools = MultiMachineTools(self.hub)
+        mm_tools = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
         core_tools = CoreStateTools(self.core, hub=self.hub, actor="jarvis-brain")
         ctx = RequestContext(self.tool_output_chars)
         registry = ToolRegistry([

@@ -20,6 +20,7 @@ import pathlib
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -39,6 +40,90 @@ _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 _STRIKE_RE = re.compile(r"~~(.+?)~~")
 _ITALIC_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+
+def _display_width(text: str) -> int:
+    w = 0
+    for ch in text:
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def _pad_cell(text: str, width: int) -> str:
+    return text + (" " * max(0, width - _display_width(text)))
+
+
+def _split_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _format_table_block(headers: list[str], rows: list[list[str]], stash_fn) -> str:
+    ncols = max(len(headers), max((len(r) for r in rows), default=0))
+    norm_headers = [re.sub(r"\*\*|`", "", h) for h in headers] + [""] * (ncols - len(headers))
+    norm_rows = [
+        [re.sub(r"\*\*|`", "", c) for c in r] + [""] * (ncols - len(r))
+        for r in rows
+    ]
+    col_widths = [
+        max(_display_width(norm_headers[c]), max((_display_width(r[c]) for r in norm_rows), default=0))
+        for c in range(ncols)
+    ]
+    total_width = sum(col_widths) + max(0, (ncols - 1) * 3)
+    if total_width <= 42 and ncols <= 4:
+        lines = [
+            " | ".join(_pad_cell(norm_headers[c], col_widths[c]) for c in range(ncols)).rstrip(),
+            "-+-".join("-" * col_widths[c] for c in range(ncols)),
+        ]
+        for r in norm_rows:
+            lines.append(" | ".join(_pad_cell(r[c], col_widths[c]) for c in range(ncols)).rstrip())
+        return stash_fn(f"<pre>{html.escape(chr(10).join(lines))}</pre>")
+
+    # Wide table -> clean bullet cards that never wrap awkwardly on mobile
+    card_lines: list[str] = []
+    for r in norm_rows:
+        lead = html.escape(r[0]) if r else ""
+        details = []
+        for c in range(1, ncols):
+            val = r[c].strip()
+            if not val:
+                continue
+            hdr = norm_headers[c].strip()
+            if hdr:
+                details.append(f"{html.escape(hdr)}: {html.escape(val)}")
+            else:
+                details.append(html.escape(val))
+        if details:
+            card_lines.append(f"• <b>{lead}</b> — {' · '.join(details)}")
+        elif lead:
+            card_lines.append(f"• <b>{lead}</b>")
+    return stash_fn("\n".join(card_lines))
+
+
+def _convert_markdown_tables(text: str, stash_fn) -> str:
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if i + 1 < n and "|" in lines[i] and _TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_table_row(lines[i])
+            i += 2
+            rows: list[list[str]] = []
+            while i < n and "|" in lines[i] and lines[i].strip():
+                rows.append(_split_table_row(lines[i]))
+                i += 1
+            if headers and rows:
+                out.append(_format_table_block(headers, rows, stash_fn))
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
 
 
 def markdown_to_telegram_html(text: str) -> str:
@@ -60,6 +145,9 @@ def markdown_to_telegram_html(text: str) -> str:
         return _stash(f"<pre>{code}</pre>")
 
     work = _FENCE_RE.sub(_repl_fence, raw)
+
+    # 1b. Convert Markdown tables into aligned <pre> blocks or mobile-friendly bullet cards
+    work = _convert_markdown_tables(work, _stash)
 
     # 2. Extract inline code spans
     def _repl_code(m: re.Match) -> str:

@@ -32,6 +32,10 @@ from .protocol import load_token_file
 
 TG_API_BASE = "https://api.telegram.org"
 TG_MAX_TEXT_LEN = 3900
+TG_EXTRA_SYSTEM_PROMPT = (
+    "当前输出渠道为 Telegram（手机与桌面通用）。禁止使用 Markdown 表格（| --- |），"
+    "展示多条状态或对比信息时请改用简洁的分层短列表 + 行内代码，保持视觉清爽不折行。"
+)
 
 _FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
@@ -64,23 +68,31 @@ def _split_table_row(line: str) -> list[str]:
 
 
 def _format_table_block(headers: list[str], rows: list[list[str]], stash_fn) -> str:
+    """Render Markdown tables as clean, mobile-friendly Telegram bullet cards."""
     ncols = max(len(headers), max((len(r) for r in rows), default=0))
-    norm_headers = [re.sub(r"\*\*|`", "", h) for h in headers] + [""] * (ncols - len(headers))
+    norm_headers = [re.sub(r"\*\*|`", "", h).strip() for h in headers] + [""] * (ncols - len(headers))
     norm_rows = [
-        [re.sub(r"\*\*|`", "", c) for c in r] + [""] * (ncols - len(r))
+        [re.sub(r"\*\*|`", "", c).strip() for c in r] + [""] * (ncols - len(r))
         for r in rows
     ]
-    col_widths = [
-        max(_display_width(norm_headers[c]), max((_display_width(r[c]) for r in norm_rows), default=0))
-        for c in range(ncols)
-    ]
-    lines = [
-        " | ".join(_pad_cell(norm_headers[c], col_widths[c]) for c in range(ncols)).rstrip(),
-        "-+-".join("-" * col_widths[c] for c in range(ncols)),
-    ]
+    card_lines: list[str] = []
     for r in norm_rows:
-        lines.append(" | ".join(_pad_cell(r[c], col_widths[c]) for c in range(ncols)).rstrip())
-    return stash_fn(f"<pre>{html.escape(chr(10).join(lines))}</pre>")
+        lead = html.escape(r[0]) if r else ""
+        details = []
+        for c in range(1, ncols):
+            val = r[c]
+            if not val:
+                continue
+            hdr = norm_headers[c]
+            if hdr:
+                details.append(f"{html.escape(hdr)}: <code>{html.escape(val)}</code>")
+            else:
+                details.append(f"<code>{html.escape(val)}</code>")
+        if details:
+            card_lines.append(f"• <b>{lead}</b> — {' · '.join(details)}")
+        elif lead:
+            card_lines.append(f"• <b>{lead}</b>")
+    return stash_fn("\n".join(card_lines))
 
 
 def _convert_markdown_tables(text: str, stash_fn) -> str:
@@ -459,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ca-cert", default=None)
     parser.add_argument("--llm-base-url", default=None)
     parser.add_argument("--llm-model", default=None)
+    parser.add_argument("--max-calls", type=int, default=16)
     args = parser.parse_args(argv)
 
     token = (
@@ -490,7 +503,13 @@ def main(argv: list[str] | None = None) -> int:
             role="resident",
         )
 
-    brain = JarvisBrain(hub=hub, state_dir=args.state_dir, llm_profile=llm_profile)
+    brain = JarvisBrain(
+        hub=hub,
+        state_dir=args.state_dir,
+        llm_profile=llm_profile,
+        extra_system_prompt=TG_EXTRA_SYSTEM_PROMPT,
+        max_calls=args.max_calls,
+    )
     api = TelegramAPI(token)
     bot = JarvisTelegramBot(api, brain, allowed_user_ids=allowed)
     try:

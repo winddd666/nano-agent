@@ -187,21 +187,17 @@ class TelegramBotUnitTests(unittest.TestCase):
         self.assertIn("<blockquote>提示信息</blockquote>", rendered)
         self.assertIn('<pre><code class="language-python">print(1 &lt; 2)</code></pre>', rendered)
 
-    def test_markdown_table_renders_as_aligned_pre_block(self):
-        narrow = "| Node | State |\n| :--- | :--- |\n| dmit | ok |\n| beast | ok |"
-        r_narrow = markdown_to_telegram_html(narrow)
-        self.assertIn("<pre>", r_narrow)
-        self.assertIn("dmit  | ok", r_narrow)
-
-        wide = (
-            "| 节点 | 状态 | 详细角色说明 |\n"
+    def test_markdown_table_renders_as_clean_cards(self):
+        md = (
+            "| 节点 | 状态 | 备注 |\n"
             "| :--- | :--- | :--- |\n"
-            "| nju-beast | online | RTX 5060 Ti 16GB 算力开发机 |\n"
+            "| nju-beast | online | RTX 5060 Ti |\n"
+            "| vps-dmit | online | Hub + MCP |\n"
         )
-        r_wide = markdown_to_telegram_html(wide)
-        self.assertIn("<pre>", r_wide)
-        self.assertIn("nju-beast | online | RTX 5060 Ti 16GB 算力开发机", r_wide)
-        self.assertNotIn("| :--- |", r_wide)
+        rendered = markdown_to_telegram_html(md)
+        self.assertIn("• <b>nju-beast</b> — 状态: <code>online</code> · 备注: <code>RTX 5060 Ti</code>", rendered)
+        self.assertIn("• <b>vps-dmit</b> — 状态: <code>online</code> · 备注: <code>Hub + MCP</code>", rendered)
+        self.assertNotIn("| :--- |", rendered)
 
     def test_telegram_api_redacts_token_on_network_error(self):
         api = TelegramAPI("123456:SUPER_SECRET_TG_TOKEN", api_base="http://127.0.0.1:1", timeout_s=0.2)

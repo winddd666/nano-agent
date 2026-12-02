@@ -66,7 +66,8 @@ class JarvisBrain:
         smart_chat_fn=None,
         llm_profile: LLMProfile | None = None,
         smart_llm_profile: LLMProfile | None = None,
-        max_calls: int = 8,
+        extra_system_prompt: str = "",
+        max_calls: int = 16,
         tool_output_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
     ):
         if max_calls < 1:
@@ -80,6 +81,7 @@ class JarvisBrain:
         self.skills = SkillStore(skills_dir or DEFAULT_SKILLS_DIR)
         self.llm_profile = llm_profile
         self.smart_llm_profile = smart_llm_profile
+        self.extra_system_prompt = (extra_system_prompt or "").strip()
         self.chat_fn = chat_fn
         self.smart_chat_fn = smart_chat_fn
         self.max_calls = max_calls
@@ -90,6 +92,8 @@ class JarvisBrain:
 
     def _build_system_prompt(self, session_summary: str) -> str:
         parts = [_BASE_SYSTEM_PROMPT]
+        if self.extra_system_prompt:
+            parts.append("\n## 渠道与格式要求\n" + self.extra_system_prompt)
         always_rules = self.core.load_always_rules_block()
         if always_rules:
             parts.append("\n## 核心行为规则（always）\n" + always_rules)
@@ -157,9 +161,18 @@ class JarvisBrain:
         final_text = ""
 
         for step in range(self.max_calls):
-            use_schemas = None if (mm_tools.pending_approvals or step == self.max_calls - 1) else schemas
+            is_final_step = step == self.max_calls - 1
+            use_schemas = None if (mm_tools.pending_approvals or is_final_step) else schemas
             model_calls += 1
             request_msgs = ctx.build(messages)
+            if is_final_step and tool_trace and not mm_tools.pending_approvals:
+                request_msgs = [
+                    *request_msgs,
+                    {
+                        "role": "system",
+                        "content": "已到达本轮工具调用收口步骤，请直接基于已获取的工具结果用中文给出清晰总结，不要再调用工具。",
+                    },
+                ]
             assistant_msg = self._call_model(request_msgs, use_schemas, tier=eff_tier)
             messages.append(assistant_msg)
             self.sessions.append_raw_event(sid, "assistant", {"message": assistant_msg})

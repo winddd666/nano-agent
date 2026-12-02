@@ -16,12 +16,16 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from jarvis.brain import JarvisBrain
+from jarvis.hub_tools import MultiMachineTools
 from jarvis.llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
 
 
 class _StubHub:
     def list_workers(self):
         return []
+
+    def run_readonly_task(self, worker_id, task_type, params=None, wait_s=12.0):
+        return {"status": "queued", "worker_id": worker_id, "type": task_type, "error": ""}
 
 
 class LLMClientUnitTests(unittest.TestCase):
@@ -140,6 +144,42 @@ class LLMClientUnitTests(unittest.TestCase):
                 self.assertEqual(r1.text, "resident reply")
                 self.assertEqual(r2.text, "smart reply")
                 self.assertEqual(calls, [("resident", "hello daily"), ("smart", "design phase 2")])
+            finally:
+                brain.close()
+
+    def test_actionable_worker_busy_error_and_doom_loop_guard(self):
+        msg = MultiMachineTools._format_task_error("laptop-arch", "grep_files", {"status": "queued"})
+        self.assertIn("worker_busy (queued)", msg)
+        self.assertIn("laptop-arch", msg)
+
+        seen_guard = False
+        step = 0
+
+        def looping_model(messages, tools=None):
+            nonlocal step, seen_guard
+            step += 1
+            if any("[DOOM-LOOP GUARD]" in str(m.get("content", "")) for m in messages if m.get("role") == "system"):
+                seen_guard = True
+                return {"role": "assistant", "content": "stopped retrying"}
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"c{step}",
+                        "type": "function",
+                        "function": {"name": "host_metrics", "arguments": '{"worker_id":"laptop-arch"}'},
+                    }
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = JarvisBrain(hub=_StubHub(), state_dir=tmp, chat_fn=looping_model, max_calls=6)
+            try:
+                reply = brain.turn("doom-1", "check laptop")
+                self.assertTrue(seen_guard)
+                self.assertEqual(reply.text, "stopped retrying")
+                self.assertEqual(reply.model_calls, 3)
             finally:
                 brain.close()
 

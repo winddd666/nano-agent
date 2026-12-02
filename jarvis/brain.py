@@ -34,8 +34,8 @@ _BASE_SYSTEM_PROMPT = """你是个人多机助手 Jarvis（运行于自研 nano-
 2. 工具使用：
    - 查集群概览用 `list_workers`，查单机指标/GPU/服务用 `host_metrics`（多个只读调用会并发执行）。
    - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`。
-   - 读白名单机器文件用 `remote_read_file`；需要操作规范时先 `skill_list` 再按需 `skill_load`。
-   - 长工具输出若被节选，可用 `read_tool_result` 按字符偏移取回原文。
+   - 读白名单机器文件用 `remote_read_file`；搜文件前先用 `context_index` / `remote_list_files` 锁定具体子目录再 `remote_grep`，避免直接对大根目录全盘正则扫描；若节点返回 `worker_busy` 勿反复重试。
+   - 需要操作规范时先 `skill_list` 再按需 `skill_load`；长工具输出若被节选，可用 `read_tool_result` 按字符偏移取回原文。
 3. 变更审批边界（铁律）：
    - 任何启动或取消远程任务（`job_start` / `job_cancel`）都只能调用 `propose_remote_action` 提交待确认申请，绝不会立即执行。
    - 提交后立即结束工具调用，向用户列出待确认动作并请用户回复 `ok`（或 `cancel` 取消）。只有收到系统返回的真实执行结果后，才能说明操作已执行。
@@ -159,6 +159,8 @@ class JarvisBrain:
         tool_trace: list[dict] = []
         model_calls = 0
         final_text = ""
+        busy_streak = 0
+        error_sig_counts: dict[tuple[str, str], int] = {}
 
         for step in range(self.max_calls):
             is_final_step = step == self.max_calls - 1
@@ -189,6 +191,8 @@ class JarvisBrain:
 
             scheduler = ToolScheduler(registry, events)
             results = scheduler.run(calls)
+            batch_had_busy = False
+            doom_triggered = False
             for call, res in zip(calls, results):
                 fn = call.get("function") or {}
                 tname = fn.get("name", "")
@@ -200,6 +204,29 @@ class JarvisBrain:
                     sid,
                     "tool",
                     {"tool_call_id": call["id"], "name": tname, "arguments": targs, "content": res},
+                )
+                if "worker_busy" in res or res.strip() in ("错误：queued", "错误：dispatched"):
+                    batch_had_busy = True
+                if res.startswith("错误："):
+                    sig = (tname, targs)
+                    error_sig_counts[sig] = error_sig_counts.get(sig, 0) + 1
+                    if error_sig_counts[sig] >= 2:
+                        doom_triggered = True
+            if batch_had_busy:
+                busy_streak += 1
+                if busy_streak >= 2:
+                    doom_triggered = True
+            else:
+                busy_streak = 0
+            if doom_triggered:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "[DOOM-LOOP GUARD] 检测到连续重复失败或同一节点持续繁忙（worker_busy）。"
+                            "请立即停止重复相同调用，缩小搜索路径/换用其他工具，或直接基于已有结果向用户说明。"
+                        ),
+                    }
                 )
         else:
             final_text = "（已达到本轮工具调用上限，请缩小问题范围后重试。）"

@@ -201,13 +201,25 @@ class MultiMachineTools:
             })
         return json.dumps({"workers": summary}, ensure_ascii=False)
 
+    @staticmethod
+    def _format_task_error(worker_id: str, task_type: str, res: dict) -> str:
+        err = str(res.get("error") or "").strip()
+        status = str(res.get("status") or "").strip()
+        if not err and status in ("queued", "dispatched"):
+            return (
+                f"错误：worker_busy ({status}) — 节点 {worker_id} 当前正忙或上一个任务未在超时内返回"
+                f"（本次 {task_type} 未完成）。请勿立即重复相同调用，建议缩小路径/范围、改查其他节点，"
+                "或先向用户汇报现状。"
+            )
+        return f"错误：{err or status}"
+
     def _call_readonly(self, worker_id: str, task_type: str, params: dict | None = None) -> str:
         try:
             res = self.hub.run_readonly_task(worker_id, task_type, params or {})
         except Exception as exc:
             return f"错误：{exc}"
         if res.get("status") != "completed":
-            return f"错误：{res.get('error') or res.get('status')}"
+            return self._format_task_error(worker_id, task_type, res)
         payload = res.get("result")
         if isinstance(payload, dict):
             return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
@@ -281,7 +293,7 @@ class MultiMachineTools:
         except Exception as exc:
             return f"错误：{exc}"
         if res.get("status") != "completed":
-            return f"错误：{res.get('error') or res.get('status')}"
+            return self._format_task_error(worker_id, "shell_exec", res)
         payload = res.get("result")
         if isinstance(payload, dict):
             return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
@@ -315,7 +327,7 @@ class MultiMachineTools:
         except Exception as exc:
             return f"错误：{exc}"
         if res.get("status") != "completed":
-            return f"错误：{res.get('error') or res.get('status')}"
+            return self._format_task_error(worker_id, str(res.get("type") or "job_start"), res)
 
         payload = res.get("result") or {}
         job_id = payload.get("job_id")
@@ -389,7 +401,7 @@ class MultiMachineTools:
         except Exception as exc:
             return f"错误：{exc}"
         if res.get("status") != "completed":
-            return f"错误：{res.get('error') or res.get('status')}"
+            return self._format_task_error(worker_id, str(res.get("type") or "job_cancel"), res)
         payload = res.get("result") or {}
         if isinstance(payload, dict):
             return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)

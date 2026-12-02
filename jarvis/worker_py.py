@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -174,6 +175,16 @@ class PythonWorker:
             )
             for u in self.server_urls
         ]
+        self._result_clients = [
+            PersistentHTTPClient(
+                u,
+                timeout_s=15.0,
+                allow_insecure_http=allow_insecure_http,
+                ca_cert=ca_cert,
+            )
+            for u in self.server_urls
+        ]
+        self._task_pool = ThreadPoolExecutor(max_workers=4)
         self.jobs = JobManager(
             cwd=self.workspace_dir,
             max_jobs=max_jobs,
@@ -346,19 +357,104 @@ class PythonWorker:
                 walk(root, str(root), 1)
         return {"roots": [str(r) for r in roots], "entries": entries, "truncated": truncated}
 
-    def _safe_grep_files(self, pattern: str, path: str, max_matches: int) -> dict:
+    def _safe_grep_files(
+        self,
+        pattern: str,
+        path: str,
+        max_matches: int,
+        timeout_s: float = 5.0,
+    ) -> dict:
         roots = self._resolve_scan_roots(path)
+        matches: list[dict] = []
+        truncated = False
+        timed_out = False
+
+        # Prefer ripgrep (fast, respects .gitignore) with a hard wall-clock timeout
+        rg_bin = shutil.which("rg")
+        if rg_bin and roots:
+            cmd = [
+                rg_bin,
+                "--no-heading",
+                "--line-number",
+                "--with-filename",
+                "--ignore-case",
+                "--max-filesize",
+                "1M",
+                "--glob",
+                "!.env",
+                "--glob",
+                "!.env.*",
+                "--glob",
+                "!.ssh/**",
+                "--glob",
+                "!*.pem",
+                "--glob",
+                "!*.key",
+                "--glob",
+                "!*admin.token",
+                "--",
+                pattern,
+                *[str(r) for r in roots],
+            ]
+            raw_out = ""
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(1.0, float(timeout_s)),
+                )
+                raw_out = proc.stdout or ""
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                truncated = True
+                out_part = exc.stdout
+                if isinstance(out_part, bytes):
+                    raw_out = out_part.decode("utf-8", errors="replace")
+                elif isinstance(out_part, str):
+                    raw_out = out_part
+            except OSError:
+                rg_bin = None
+
+            if rg_bin:
+                for line in raw_out.splitlines():
+                    parts = line.split(":", 2)
+                    if len(parts) < 3:
+                        continue
+                    fstr, lno_s, text = parts
+                    fpath = pathlib.Path(fstr)
+                    if fpath.is_symlink() or fpath.name in _BLOCKED_BASENAMES or fpath.name.startswith(".env."):
+                        continue
+                    try:
+                        lno = int(lno_s)
+                    except ValueError:
+                        continue
+                    matches.append({"file": fstr, "line": lno, "text": text[:300]})
+                    if len(matches) >= max_matches:
+                        truncated = True
+                        break
+                return {
+                    "pattern": pattern,
+                    "matches": matches,
+                    "truncated": truncated,
+                    "timed_out": timed_out,
+                    "engine": "rg",
+                }
+
+        # Pure-Python fallback with hard monotonic deadline
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
         try:
             rx = re.compile(pattern, re.IGNORECASE)
         except re.error:
             rx = re.compile(re.escape(pattern), re.IGNORECASE)
 
-        matches: list[dict] = []
-        truncated = False
-
         def scan_file(fpath: pathlib.Path) -> None:
-            nonlocal truncated
+            nonlocal truncated, timed_out
             if truncated:
+                return
+            if time.monotonic() >= deadline:
+                truncated = True
+                timed_out = True
                 return
             if fpath.is_symlink() or fpath.name in _BLOCKED_BASENAMES or fpath.name.startswith(".env."):
                 return
@@ -378,8 +474,12 @@ class PythonWorker:
                         return
 
         def walk_grep(dir_path: pathlib.Path) -> None:
-            nonlocal truncated
+            nonlocal truncated, timed_out
             if truncated:
+                return
+            if time.monotonic() >= deadline:
+                truncated = True
+                timed_out = True
                 return
             try:
                 children = sorted(dir_path.iterdir(), key=lambda p: p.name)
@@ -403,7 +503,13 @@ class PythonWorker:
             elif root.is_dir():
                 walk_grep(root)
 
-        return {"pattern": pattern, "matches": matches, "truncated": truncated}
+        return {
+            "pattern": pattern,
+            "matches": matches,
+            "truncated": truncated,
+            "timed_out": timed_out,
+            "engine": "python",
+        }
 
     def _safe_shell_exec(
         self,
@@ -609,7 +715,25 @@ class PythonWorker:
         if status != 200:
             raise RuntimeError(f"register failed status={status}: {data}")
 
-    def run_once(self) -> int:
+    def _run_and_report(self, task: dict, *, client: PersistentHTTPClient | None = None) -> None:
+        ok, res, err = self.execute_task(task)
+        target_client = client or self._result_clients[self._hub_index]
+        try:
+            target_client.post_json(
+                "/api/v1/worker/result",
+                {
+                    "task_id": task["task_id"],
+                    "ok": ok,
+                    "data": res,
+                    "error": err,
+                    "metrics": read_host_metrics(include_gpu=False),
+                },
+                token=self.token,
+            )
+        except Exception:
+            pass
+
+    def run_once(self, *, async_dispatch: bool = False) -> int:
         payload = {
             "timeout_s": self.poll_timeout_s,
             "metrics": read_host_metrics(include_gpu=False),
@@ -621,19 +745,13 @@ class PythonWorker:
         if status != 200:
             raise RuntimeError(f"poll failed status={status}: {data}")
         tasks = data.get("tasks") or []
-        for task in tasks:
-            ok, res, err = self.execute_task(task)
-            self.client.post_json(
-                "/api/v1/worker/result",
-                {
-                    "task_id": task["task_id"],
-                    "ok": ok,
-                    "data": res,
-                    "error": err,
-                    "metrics": read_host_metrics(include_gpu=False),
-                },
-                token=self.token,
-            )
+        if async_dispatch:
+            res_client = self._result_clients[self._hub_index]
+            for task in tasks:
+                self._task_pool.submit(self._run_and_report, task, client=res_client)
+        else:
+            for task in tasks:
+                self._run_and_report(task, client=self.client)
         return len(tasks)
 
     def run_forever(self, stop_event: threading.Event | None = None) -> None:
@@ -647,7 +765,7 @@ class PythonWorker:
                     if not registered:
                         self.register()
                         registered = True
-                    self.run_once()
+                    self.run_once(async_dispatch=True)
                     backoff = 0.5
                     fail_streak = 0
                 except PermissionError:
@@ -666,7 +784,10 @@ class PythonWorker:
             self.close()
 
     def close(self) -> None:
+        self._task_pool.shutdown(wait=False, cancel_futures=True)
         for c in self._clients:
+            c.close()
+        for c in self._result_clients:
             c.close()
         with self._job_lock:
             self.jobs.close("worker_shutdown")

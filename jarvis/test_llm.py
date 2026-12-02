@@ -183,6 +183,35 @@ class LLMClientUnitTests(unittest.TestCase):
             finally:
                 brain.close()
 
+    def test_brain_forces_text_synthesis_if_model_emits_tool_calls_on_final_step(self):
+        calls = 0
+
+        def stubborn_model(messages, tools=None):
+            nonlocal calls
+            calls += 1
+            if tools is None and any("本轮已收集到的工具结果摘要如下" in str(m.get("content", "")) for m in messages):
+                return {"role": "assistant", "content": "已汇总前两步结果：节点处于 queued。"}
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"s{calls}",
+                        "type": "function",
+                        "function": {"name": "host_metrics", "arguments": '{"worker_id":"laptop-arch"}'},
+                    }
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = JarvisBrain(hub=_StubHub(), state_dir=tmp, chat_fn=stubborn_model, max_calls=2)
+            try:
+                reply = brain.turn("synth-1", "check status")
+                self.assertIn("已汇总前两步结果", reply.text)
+                self.assertNotIn("达到本轮工具调用上限", reply.text)
+            finally:
+                brain.close()
+
 
 if __name__ == "__main__":
     unittest.main()

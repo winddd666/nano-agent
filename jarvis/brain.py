@@ -189,6 +189,11 @@ class JarvisBrain:
                 final_text = (assistant_msg.get("content") or "").strip()
                 break
 
+            if is_final_step:
+                # Model emitted tool_calls even without tool schemas on the final step; do not execute dead-end calls.
+                final_text = (assistant_msg.get("content") or "").strip()
+                break
+
             scheduler = ToolScheduler(registry, events)
             results = scheduler.run(calls)
             batch_had_busy = False
@@ -228,7 +233,32 @@ class JarvisBrain:
                         ),
                     }
                 )
-        else:
+        if not final_text and tool_trace and not mm_tools.pending_approvals:
+            # Force one clean text-only synthesis pass with NO tool_calls in history so findings are never discarded.
+            trace_lines = [
+                f"- {t['name']}({t['arguments'][:120]}): {t['preview']}"
+                for t in tool_trace[-12:]
+            ]
+            synth_msgs = [
+                {"role": "system", "content": self._build_system_prompt(state.get("summary") or "")},
+                {
+                    "role": "user",
+                    "content": (
+                        f"用户原问题：{eff_text}\n\n"
+                        "本轮已收集到的工具结果摘要如下（已达工具步数上限，请勿再调用任何工具）：\n"
+                        + "\n".join(trace_lines)
+                        + "\n\n请直接用中文汇总目前已查到的关键结论，并简短说明还缺哪部分信息（如有）。"
+                    ),
+                },
+            ]
+            try:
+                model_calls += 1
+                synth_msg = self._call_model(synth_msgs, None, tier=eff_tier)
+                final_text = (synth_msg.get("content") or "").strip()
+            except Exception:
+                final_text = ""
+
+        if not final_text:
             final_text = "（已达到本轮工具调用上限，请缩小问题范围后重试。）"
 
         pending = mm_tools.pending_approvals[-1] if mm_tools.pending_approvals else None

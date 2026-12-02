@@ -22,18 +22,12 @@ from .core_state import (
     MAX_PROJECT_SUMMARY_CHARS,
     VALID_MEMORY_KINDS,
     VALID_MEMORY_SCOPES,
-    resolve_deepseek_key,
     utc_now,
 )
+from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
 
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-
-
-def _default_chat(messages: list[dict]) -> dict:
-    import model
-
-    return model.chat(messages, tools=None)
 
 
 def _extract_json_object(raw_text: str) -> dict:
@@ -132,6 +126,7 @@ def consolidate_store(
     store: JarvisCoreStore,
     *,
     chat_fn=None,
+    profile: LLMProfile | None = None,
     export_dir: str | pathlib.Path | None = None,
     force: bool = False,
     dry_run: bool = False,
@@ -168,14 +163,22 @@ def consolidate_store(
 
     llm_used = False
     llm_reason = "skipped"
+    llm_model = None
     updated_projects: list[str] = []
     archived_ids: list[str] = []
     merged_replacements: list[str] = []
 
     has_work = bool(projects or sessions or len(active_pull) > 1)
-    can_call_llm = chat_fn is not None or bool(resolve_deepseek_key())
-    if has_work and can_call_llm:
-        caller = chat_fn or _default_chat
+    eff_profile = None
+    caller = chat_fn
+    if caller is None and has_work:
+        eff_profile = profile or resolve_llm_profile("resident")
+        if eff_profile is not None:
+            client = OpenAICompatClient(eff_profile)
+            caller = lambda msgs: client.chat(msgs, tools=None, temperature=0.0)
+            llm_model = eff_profile.model
+
+    if has_work and caller is not None:
         msgs = _build_consolidation_prompt(projects, sessions, active_pull)
         resp = caller(msgs)
         content = ""
@@ -283,6 +286,7 @@ def consolidate_store(
         "dry_run": bool(dry_run),
         "llm_used": llm_used,
         "llm_reason": llm_reason,
+        "llm_model": llm_model,
         "duplicates_superseded": superseded_ids,
         "updated_projects": updated_projects,
         "merged_superseded": merged_replacements,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import argparse
 import json
 import os
 import pathlib
@@ -19,7 +20,9 @@ from tool_registry import ToolRegistry  # noqa: E402
 
 from .core_state import JarvisCoreStore, resolve_deepseek_key  # noqa: E402
 from .core_tools import CoreStateTools  # noqa: E402
-from .hub_tools import HubClient, MultiMachineTools  # noqa: E402
+from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools  # noqa: E402
+from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile  # noqa: E402
+from .protocol import load_token_file  # noqa: E402
 from .session import MemoryStore, SessionStore  # noqa: E402
 from .skills import SkillStore  # noqa: E402
 
@@ -60,6 +63,9 @@ class JarvisBrain:
         *,
         skills_dir: str | pathlib.Path | None = None,
         chat_fn=None,
+        smart_chat_fn=None,
+        llm_profile: LLMProfile | None = None,
+        smart_llm_profile: LLMProfile | None = None,
         max_calls: int = 8,
         tool_output_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
     ):
@@ -72,9 +78,15 @@ class JarvisBrain:
         self.memory = MemoryStore(self.state_dir)
         self.sessions = SessionStore(self.state_dir)
         self.skills = SkillStore(skills_dir or DEFAULT_SKILLS_DIR)
-        self.chat_fn = chat_fn or default_chat
+        self.llm_profile = llm_profile
+        self.smart_llm_profile = smart_llm_profile
+        self.chat_fn = chat_fn
+        self.smart_chat_fn = smart_chat_fn
         self.max_calls = max_calls
         self.tool_output_chars = tool_output_chars
+
+    def close(self) -> None:
+        self.core.close()
 
     def _build_system_prompt(self, session_summary: str) -> str:
         parts = [_BASE_SYSTEM_PROMPT]
@@ -85,15 +97,41 @@ class JarvisBrain:
             parts.append("\n## 本会话较早轮次压缩摘要\n" + session_summary)
         return "\n".join(parts)
 
-    def _call_model(self, messages: list[dict], schemas: list[dict] | None) -> dict:
-        if self.chat_fn is default_chat:
-            resolve_deepseek_key()
-        return self.chat_fn(messages, tools=schemas)
+    def _resolve_chat_fn(self, tier: str = "resident"):
+        if tier == "smart":
+            if self.smart_chat_fn is not None:
+                return self.smart_chat_fn
+            prof = self.smart_llm_profile or resolve_llm_profile("smart")
+            if prof is not None:
+                self.smart_llm_profile = prof
+                self.smart_chat_fn = OpenAICompatClient(prof).chat
+                return self.smart_chat_fn
+        if self.chat_fn is not None:
+            return self.chat_fn
+        prof = self.llm_profile or resolve_llm_profile("resident")
+        if prof is not None:
+            self.llm_profile = prof
+            self.chat_fn = OpenAICompatClient(prof).chat
+            return self.chat_fn
+        resolve_deepseek_key()
+        return default_chat
 
-    def turn(self, session_id: str, user_text: str) -> BrainReply:
+    def _call_model(self, messages: list[dict], schemas: list[dict] | None, *, tier: str = "resident") -> dict:
+        fn = self._resolve_chat_fn(tier=tier)
+        return fn(messages, tools=schemas)
+
+    def turn(self, session_id: str, user_text: str, *, tier: str = "resident") -> BrainReply:
+        eff_tier = tier
+        eff_text = user_text
+        for prefix in ("/think ", "/smart "):
+            if eff_text.startswith(prefix):
+                eff_tier = "smart"
+                eff_text = eff_text[len(prefix):].strip()
+                break
+
         state = self.sessions.load(session_id)
         sid = state["session_id"]
-        self.sessions.append_raw_event(sid, "user", {"content": user_text})
+        self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
         mm_tools = MultiMachineTools(self.hub)
         core_tools = CoreStateTools(self.core, hub=self.hub, actor="jarvis-brain")
@@ -111,7 +149,7 @@ class JarvisBrain:
         messages: list[dict] = [
             {"role": "system", "content": self._build_system_prompt(state.get("summary") or "")},
             *list(state.get("recent_turns") or []),
-            {"role": "user", "content": user_text},
+            {"role": "user", "content": eff_text},
         ]
 
         tool_trace: list[dict] = []
@@ -122,7 +160,7 @@ class JarvisBrain:
             use_schemas = None if (mm_tools.pending_approvals or step == self.max_calls - 1) else schemas
             model_calls += 1
             request_msgs = ctx.build(messages)
-            assistant_msg = self._call_model(request_msgs, use_schemas)
+            assistant_msg = self._call_model(request_msgs, use_schemas, tier=eff_tier)
             messages.append(assistant_msg)
             self.sessions.append_raw_event(sid, "assistant", {"message": assistant_msg})
 
@@ -222,3 +260,67 @@ class JarvisBrain:
             "请向用户简明汇报实际执行状态或结果。"
         )
         return self.turn(sid, followup)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Jarvis Resident Brain CLI (Magpie / OpenAI-compatible)")
+    parser.add_argument("--state-dir", default=str(pathlib.Path.home() / ".local" / "state" / "nano-jarvis-brain"))
+    parser.add_argument("--cluster-dir", default=str(DEFAULT_CLUSTER_DIR))
+    parser.add_argument("--hub-urls", default=None)
+    parser.add_argument("--admin-token-file", default=None)
+    parser.add_argument("--ca-cert", default=None)
+    parser.add_argument("--session", default="cli-default")
+    parser.add_argument("--tier", choices=("resident", "smart"), default="resident")
+    parser.add_argument("--base-url", default=None, help="Override resident LLM base_url (e.g. http://127.0.0.1:3425/v1)")
+    parser.add_argument("--model", default=None, help="Override resident LLM model (e.g. qoder-team/qfmodel)")
+    parser.add_argument("--once", default=None, help="Run a single user turn and exit")
+    args = parser.parse_args(argv)
+
+    urls = [u.strip() for u in args.hub_urls.split(",") if u.strip()] if args.hub_urls else None
+    if args.admin_token_file:
+        if not urls:
+            raise ValueError("--hub-urls must be provided with --admin-token-file")
+        hub = HubClient(urls, load_token_file(args.admin_token_file), ca_cert=args.ca_cert)
+    else:
+        hub = HubClient.from_cluster_dir(args.cluster_dir, hub_urls=urls)
+
+    llm_profile = None
+    if args.base_url or args.model:
+        base_prof = resolve_llm_profile("resident")
+        llm_profile = LLMProfile(
+            base_url=args.base_url or (base_prof.base_url if base_prof else "http://127.0.0.1:3425/v1"),
+            model=args.model or (base_prof.model if base_prof else "qoder-team/qfmodel"),
+            api_key=(base_prof.api_key if base_prof else "magpie-local"),
+            role="resident",
+        )
+
+    brain = JarvisBrain(hub=hub, state_dir=args.state_dir, llm_profile=llm_profile)
+    try:
+        if args.once:
+            reply = brain.turn(args.session, args.once, tier=args.tier)
+            print(reply.text)
+            return 0
+        prof = brain.llm_profile or resolve_llm_profile(args.tier)
+        print(f"[jarvis.brain] session={args.session} profile={prof}", file=sys.stderr)
+        while True:
+            try:
+                line = input("you> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line:
+                continue
+            if line.lower() in ("exit", "quit", "/quit"):
+                break
+            if line.lower() in ("ok", "cancel") and brain.sessions.load(args.session).get("pending_approval"):
+                reply = brain.resolve_approval(args.session, approve=(line.lower() == "ok"))
+            else:
+                reply = brain.turn(args.session, line, tier=args.tier)
+            print(f"jarvis> {reply.text}\n")
+        return 0
+    finally:
+        brain.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
